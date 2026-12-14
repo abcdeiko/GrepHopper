@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+test "$(uname -sm)" = "Darwin arm64" || { echo "The bundled MLX profile targets Apple Silicon macOS" >&2; exit 1; }
+if [ "$#" -gt 1 ]; then
+  echo "Usage: $0 [--quality]" >&2
+  exit 2
+fi
+case "${1:-}" in
+  "")
+    model_dir=.grephopper/qwen
+    manifest=bin/qwen.sha256
+    base=https://huggingface.co/mlx-community/Qwen2.5-1.5B-Instruct-4bit/resolve/8b403126fc14f14cfc99bb4cfa72ecbc129ea677
+    ;;
+  --quality)
+    model_dir=.grephopper/qwen35-9b
+    manifest=bin/qwen35-9b.sha256
+    base=https://huggingface.co/mlx-community/Qwen3.5-9B-MLX-4bit/resolve/938d8919941c6e7efd3c7150eff7fe9d12afa631
+    ;;
+  *)
+    echo "Usage: $0 [--quality]" >&2
+    exit 2
+    ;;
+esac
+./bin/setup-vectors
+python3 -m venv .grephopper/mlx
+.grephopper/mlx/bin/python -m pip install 'mlx-lm==0.32.2' '.[vectors]'
+mkdir -p "$model_dir"
+temporary=
+trap '[ -z "$temporary" ] || rm -f "$temporary"' EXIT
+trap 'exit 1' HUP INT TERM
+while read -r digest filename; do
+  dest="$model_dir/$filename"
+  if [ -f "$dest" ] && printf '%s  %s\n' "$digest" "$dest" | shasum -a 256 -c -; then continue; fi
+  temporary="$dest.part.$$"
+  curl -q -fLsS --retry 2 "$base/$filename" -o "$temporary"
+  printf '%s  %s\n' "$digest" "$temporary" | shasum -a 256 -c -
+  mv "$temporary" "$dest"
+  temporary=
+done < "$manifest"
+if [ "${1:-}" = --quality ]; then
+  touch "$model_dir/.grephopper-ready"
+fi

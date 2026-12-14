@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./bin/setup-vectors
+mkdir -p .grephopper/reranker
+model_url=https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1/resolve/1427fd652930e4ba29e8149678df786c240d8825
+fetch() {
+  dest=".grephopper/reranker/$2"
+  if [ -f "$dest" ] && printf '%s  %s\n' "$3" "$dest" | shasum -a 256 -c -; then return; fi
+  curl -fLsS --retry 2 "$model_url/$1" -o "$dest.part"
+  printf '%s  %s\n' "$3" "$dest.part" | shasum -a 256 -c -
+  mv "$dest.part" "$dest"
+}
+fetch tokenizer.json tokenizer.json 62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626
+fetch onnx/model_qint8_arm64.onnx model.onnx 1825907d6c1a9001ff78124780bbde20a614a8c3df3b63409cf3c72c6fe5c8b4

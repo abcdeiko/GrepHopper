@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
+if [ ! -x "$root/.grephopper/mlx/bin/python" ]; then
+  echo "Run $root/bin/setup-local first" >&2
+  exit 1
+fi
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export GREPHOPPER_E5_DIR="$root/.grephopper/e5"
+model_dir="$root/.grephopper/qwen"
+quality_dir="$root/.grephopper/qwen35-9b"
+quality_manifest="$root/bin/qwen35-9b.sha256"
+quality_ready() {
+  [ -f "$quality_dir/.grephopper-ready" ] && [ -s "$quality_manifest" ] || return 1
+  while read -r _ filename; do
+    [ -s "$quality_dir/$filename" ] || return 1
+  done < "$quality_manifest"
+}
+if quality_ready; then
+  model_dir="$quality_dir"
+fi
+export GREPHOPPER_MLX_DIR="${GREPHOPPER_MLX_DIR:-$model_dir}"
+exec "$root/.grephopper/mlx/bin/python" "$root/bin/grephopper" "$@"

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p .grephopper/e5
+python3 -m venv .grephopper/runtime
+.grephopper/runtime/bin/python -m pip install '.[vectors]'
+base=https://huggingface.co/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78
+fetch() {
+  dest=".grephopper/e5/${1##*/}"
+  if [ -f "$dest" ] && printf '%s  %s\n' "$2" "$dest" | shasum -a 256 -c -; then return; fi
+  curl -fLsS --retry 2 "$base/$1" -o "$dest.part"
+  printf '%s  %s\n' "$2" "$dest.part" | shasum -a 256 -c -
+  mv "$dest.part" "$dest"
+}
+fetch tokenizer.json 0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39
+fetch onnx/model_quantized.onnx f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193

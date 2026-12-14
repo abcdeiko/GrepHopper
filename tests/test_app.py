@@ -1,0 +1,205 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from itertools import product
+from pathlib import Path
+
+from grephopper import mcp
+
+
+class Application(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GREPHOPPER_")
+        }
+        self.env["XDG_CACHE_HOME"] = str(self.root / "cache")
+        self.a = self.root / "client"
+        self.b = self.root / "server"
+        self.a.mkdir()
+        self.b.mkdir()
+        self.file = self.a / "store.py"
+        self.file.write_text("def restore_purchase():\n    return True\n")
+        (self.b / "store.py").write_text("def process_invoice():\n    return 42\n")
+        self.cmd = [
+            sys.executable,
+            "-m",
+            "grephopper",
+            "--root",
+            str(self.a),
+            "--root",
+            str(self.b),
+        ]
+
+    def cli(self, *args, ok=True):
+        p = subprocess.run(
+            self.cmd + list(args),
+            env=self.env,
+            text=True,
+            capture_output=True,
+            timeout=45,
+        )
+        self.assertEqual(p.returncode, 0 if ok else 1, p.stderr)
+        return json.loads(p.stdout) if ok else p.stderr
+
+    def test_memory_lifecycle_and_scope(self):
+        stats = self.cli("index")
+        self.assertEqual(len(stats["roots"]), 2)
+        self.cli("read", "store.py", ok=False)
+        ref = self.cli("read", "store.py", "--repo", str(self.a))
+        src = json.dumps({k: ref[k] for k in ("path", "repo", "digest")})
+        note = self.cli("remember", "Purchase", "Restore a purchase", "--source", src)
+        self.assertEqual(note["status"], "draft")
+        self.cli("verify", note["id"])
+        self.assertEqual(self.cli("memory")[0]["status"], "verified")
+        self.file.write_text("def replace_purchase():\n    return False\n")
+        self.assertEqual(self.cli("memory")[0]["status"], "stale")
+        self.cli("verify", note["id"], ok=False)
+        self.cli("remember", "Old", "Stale", "--source", src, ok=False)
+        self.assertEqual(self.cli("search", "replace_purchase")[0]["path"], "store.py")
+        self.file.unlink()
+        self.cli("read", "store.py", "--repo", str(self.a), ok=False)
+        self.cmd = self.cmd[:3] + ["--db", stats["database"]]
+        self.assertEqual(len(self.cli("overview")["repositories"]), 2)
+        self.cli("--root", str(self.b), "overview", ok=False)
+
+    @contextmanager
+    def serve(self, *flags, version="2025-06-18"):
+        with subprocess.Popen(
+            self.cmd + ["serve", *flags],
+            env=self.env,
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as p:
+            try:
+
+                def send(method, params=None, notify=False):
+                    msg = dict(jsonrpc="2.0", method=method, params=params or {})
+                    if not notify:
+                        msg["id"] = 12
+                    print(json.dumps(msg), file=p.stdin, flush=True)
+                    if not notify:
+                        return json.loads(p.stdout.readline())
+
+                info = send("initialize", dict(protocolVersion=version))["result"]
+                self.assertIn("tools", info["capabilities"])
+                expected = version if version in mcp.VERSIONS else mcp.VERSIONS[0]
+                self.assertEqual(info["protocolVersion"], expected)
+                send("notifications/initialized", notify=True)
+                tools = {t["name"]: t for t in send("tools/list")["result"]["tools"]}
+
+                def call(name, **kw):
+                    return send("tools/call", dict(name=name, arguments=kw))
+
+                def value(name, **kw):
+                    result = call(name, **kw)["result"]
+                    self.assertFalse(result["isError"], result)
+                    return json.loads(result["content"][0]["text"])
+
+                yield tools, call, value
+                self.assertEqual(send("ping")["result"], {})
+            finally:
+                p.stdin.close()
+                p.wait(timeout=10)
+
+    def test_protocol_and_live_refresh(self):
+        with self.serve() as (tools, call, value):
+            self.assertNotIn("remember", tools)
+            self.assertNotIn(
+                "synthesize", tools["research"]["inputSchema"]["properties"]
+            )
+            self.assertEqual(
+                call("search", query="abc", limit=True)["error"]["code"], -32602
+            )
+            self.assertEqual(call("remember")["error"]["code"], -32602)
+            self.assertTrue(call("read", path="../other")["result"]["isError"])
+            self.assertTrue(value("get_context", query="restore_purchase")["evidence"])
+            self.file.write_text("def refund_subscription():\n    return 23\n")
+            self.assertIn(
+                "refund_subscription",
+                value("read", path="store.py", repo=str(self.a))["text"],
+            )
+            for name in ["trace", "impact", "research"]:
+                self.assertTrue(value(name, query="refund_subscription"))
+
+    def fake_codex(self):
+        self.env.update(PATH=str(self.root), CODEX_HOME=str(self.root / "isolated"))
+        (self.root / "git").symlink_to(shutil.which("git"))
+        cli = self.root / "codex"
+        cli.write_text(f"""#!{sys.executable}
+import json, sys
+sys.stdin.read()
+model = sys.argv[sys.argv.index("-m") + 1]
+print(json.dumps(dict(type="thread.started")))
+print(json.dumps(dict(type="turn.started")))
+print(json.dumps(dict(type="item.completed", item=dict(type="agent_message", text="E1 | " + model))))
+print(json.dumps(dict(type="turn.completed")))
+""")
+        cli.chmod(0o700)
+
+    def test_cli_research_model(self):
+        self.fake_codex()
+        db = self.root / "test.sqlite3"
+        self.cmd.extend(["--db", str(db)])
+        query = "restore_purchase"
+        for cmd in ("research", "save_research", "serve"):
+            args = [cmd] if cmd == "serve" else [cmd, query]
+            error = self.cli(*args, "--research-model", "astra-low", ok=False)
+            self.assertIn(
+                "--allow-synthesis" if cmd == "serve" else "--synthesize", error
+            )
+            self.assertFalse(db.exists())
+        flags = ("--synthesize", "--research-model")
+        report = self.cli("research", query, *flags, "astra-low")
+        self.assertIn("gpt-6.3-astra", report["report"])
+        saved = self.cli("save_research", query, *flags, "terra-low")
+        self.assertIn("gpt-6.1-terra", saved["report"]["report"])
+
+    def test_mcp_research_permissions(self):
+        self.fake_codex()
+        args = dict(query="restore_purchase", synthesize=True)
+        for write, synthesis in product((False, True), repeat=2):
+            flags = ["--allow-memory"] if write else []
+            if synthesis:
+                flags += ["--allow-synthesis", "--research-model", "astra-low"]
+            with (
+                self.subTest(flags=flags),
+                self.serve(*flags, version="unknown") as session,
+            ):
+                tools, call, value = session
+                self.assertEqual("save_research" in tools, write)
+                for name in ("research", "save_research"):
+                    if name in tools:
+                        props = tools[name]["inputSchema"]["properties"]
+                        self.assertNotIn("research_model", props)
+                        self.assertEqual("synthesize" in props, synthesis)
+                        override = call(name, **args, research_model="terra-low")
+                        self.assertEqual(override["error"]["code"], -32602)
+                    if not synthesis or name not in tools:
+                        self.assertEqual(call(name, **args)["error"]["code"], -32602)
+                        continue
+                    report = value(name, **args)
+                    if name == "save_research":
+                        report = report["report"]
+                    self.assertEqual(report["model_usage"]["profile"], "astra-low")
+                    self.assertIn("gpt-6.3-astra", report["report"])
+                plain = value("research", query=args["query"])
+                self.assertEqual(plain["synthesis"], "disabled")
+                if synthesis:
+                    failed = call("research", query=" ", synthesize=True)
+                    self.assertTrue(failed["result"]["isError"])
+
+    def test_concurrent_first_use(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.cli("overview"), range(8)))
+        self.assertTrue(all(len(r["repositories"]) == 2 for r in results))

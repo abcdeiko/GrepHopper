@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grephopper-local"
+version = "0.3.0"
+description = "Local multi-repository code research for humans and MCP clients"
+requires-python = ">=3.11"
+dependencies = []
+readme = "README.md"
+
+[project.scripts]
+grephopper = "grephopper.cli:main"
+
+[tool.setuptools]
+packages = ["grephopper"]
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = [".grephopper"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[project.optional-dependencies]
+vectors = ["numpy>=1.26", "onnxruntime>=1.17", "tokenizers>=0.20"]
+translation = ["sentencepiece>=0.2"]

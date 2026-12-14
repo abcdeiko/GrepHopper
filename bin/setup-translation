@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./bin/setup-vectors
+.grephopper/runtime/bin/python -m pip install '.[translation]'
+mkdir -p .grephopper/translate
+translation_url=https://huggingface.co/Xenova/opus-mt-ru-en/resolve/afe8c6c738ec81b6d033fd8f44f9678a639a7c67
+while read -r hash file; do
+  target=".grephopper/translate/${file##*/}"
+  if [ -f "$target" ] && printf '%s  %s\n' "$hash" "$target" | shasum -a 256 -c -; then continue; fi
+  curl -fLsS --retry 2 "$translation_url/$file" -o "$target.part"
+  printf '%s  %s\n' "$hash" "$target.part" | shasum -a 256 -c -
+  mv "$target.part" "$target"
+done <<'FILES'
+60dc7d0906dbe42a1d740cdd7e84ce1534685b81fbe16005a0301adac69086ce config.json
+5cf0d95d930d8d3e783c9e2f46a72f08b43a18060dab4ddefbcb66a733efedcb vocab.json
+16bebef1389a0b8ab452772c4e35b9e605e5713f8ac7baa71ca701394eaa086d target.spm
+745998e51ba5b058e38b7ac7765c25c43ed5c1c39cc92b27163b9b2e323c9d7c  source.spm
+c10df0466540534bb70c4402d539c349b8bfa9968184cad89f51408cf13e7eb7 onnx/encoder_model_quantized.onnx
+d880abf58612013815554ef55c98d0f28b68190b2cb6f65c39d6e834f51dda8c onnx/decoder_model_quantized.onnx
+FILES

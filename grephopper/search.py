@@ -1,0 +1,2185 @@
+"""Rank indexed source and assemble cited context under a size budget."""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+import os
+import re
+import sqlite3
+import struct
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from collections.abc import Callable, Collection, Sequence
+from contextlib import contextmanager
+from functools import lru_cache
+from itertools import chain
+from pathlib import PurePosixPath
+from typing import Protocol
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from .index import PublishedIndex
+from .lines import physical_lines
+
+# Aliases broaden a query. Exact user terms still receive the largest weight.
+_CONCEPTS = (
+    (
+        "войти авторизация авторизоваться вход логин",
+        "auth authentication signin login authenticate session",
+    ),
+    ("регистрация зарегистрировать", "registration register signup"),
+    (
+        "подписка подписки подписку подписок премиум",
+        "subscription subscribe premium entitlement",
+    ),
+    (
+        "покупка покупки покупку покупок оплата оплатить платеж платёж платежи",
+        "purchase billing payment pay checkout transaction",
+    ),
+    (
+        "восстановить восстанавливает восстановление восстановлению",
+        "restore recovery recover resync",
+    ),
+    ("возврат вернуть компенсация", "refund reimbursement reimburse"),
+    (
+        "уведомление уведомления уведомлений оповещение",
+        "notification alert notify push",
+    ),
+    ("удалить удаление удаляется деактивация", "delete remove deactivate erase"),
+    ("отменить отмена отменяет отмену", "cancel cancellation revoke void"),
+    ("продлить продление продлевается", "renew renewal extend extension"),
+    ("аккаунт аккаунта профиль учётная учетная", "account profile identity user"),
+    ("корзина корзины корзину", "cart basket"),
+    ("заказ заказы заказа заказов", "order orders checkout"),
+    ("бесплатный пробный пробного пробном", "trial free introductory"),
+    ("доставка доставки отправление", "shipping delivery shipment fulfillment"),
+    ("склад остаток инвентарь", "inventory stock quantity"),
+    (
+        "права разрешение разрешения доступ",
+        "permission access privileges authorization",
+    ),
+    ("ошибка ошибки ошибок сбой", "error exception failure retry"),
+    ("повтор попытка повторно", "retry attempt repeat"),
+    ("поиск ищет найти", "search lookup find match"),
+    ("сообщение сообщения сообщений переписка", "message chat conversation messaging"),
+    ("отправить отправка отправляет послать", "send transmit dispatch publish"),
+    ("получить получает получение", "receive fetch load"),
+    ("сохранить сохраняет сохранение сохраняются", "save store persist write"),
+    ("проверка проверяет проверить", "validate verify check"),
+    ("выход выйти выйти logout", "logout signout"),
+    ("настройки конфигурация настроек", "settings config preferences"),
+    ("срок истекает истечение истёк", "expires expiry expiration expire timeout"),
+    ("лимит ограничение ограничения квота", "limit quota throttle ratelimit"),
+    ("заметка заметки заметок заметку", "note memo memory"),
+    (
+        "устарел устаревает устаревшие устаревший неактуальный",
+        "stale outdated invalidated",
+    ),
+    ("пометка помечает помечается помечаются маркировка", "mark flag status"),
+    ("проверено проверенный подтверждённый подтверждает", "verify verified approve"),
+    ("черновик черновики черновика", "draft pending"),
+    ("контекст контекста контекстом", "context excerpt snippet"),
+    ("число числа чисел числовой числовая целое", "number integer numeric"),
+    ("строка строки строку строкой строковое строковый", "string"),
+    ("байт байты байтов байта байтовый", "byte bytes"),
+    ("поток потока потоке", "stream io reader writer"),
+    ("срез среза срезе", "slice"),
+    ("массив массива массиве", "array"),
+    ("знаковый знаковое знакового", "signed"),
+    ("беззнаковый беззнаковое беззнакового", "unsigned"),
+    ("плавающий плавающей плавающее", "float floating"),
+    ("точность точности", "precision"),
+    ("длина длины длиной длине", "length size"),
+    ("граница границы границу границ", "bound limit threshold"),
+    ("нижний нижняя нижнюю нижней", "min minimum lower"),
+    ("верхний верхняя верхнюю верхней", "max maximum upper"),
+    ("кортеж кортежа кортеже", "tuple"),
+    ("условие условия условный условием", "condition conditional"),
+    ("ветка ветку ветки ветвь ветвления", "branch"),
+    ("префикс префикса префиксов", "prefix"),
+    ("индекс индекса индексом индексе", "index"),
+    ("вложенный вложенной вложенного", "nested"),
+    ("обязательный обязательным обязательно", "required mandatory"),
+    ("отсутствие отсутствующий отсутствует", "absent missing"),
+    ("маршрут маршрутизация маршрутизатор роутер", "route router routing"),
+    ("обработчик обработчики", "handler handle callback"),
+    ("терминал терминалы консоль", "terminal console tty"),
+    ("окружение окружения", "environment env envvar"),
+    ("вариант варианты вариантов", "choice option alternative"),
+    ("токен токены токенов", "token tokens"),
+    ("бюджет бюджета лимит", "budget cap"),
+    ("файл файлов файлы файла", "file filename"),
+    ("путь пути путей", "path location directory"),
+    ("репозиторий репозитория репозитории", "repo repository root"),
+    ("проект проекта проектов", "project workspace repo"),
+    ("локальный локального локально", "local"),
+    ("кэш кеш кэша кеша кэше", "cache"),
+    ("исходник исходники исходный исходного исходников", "source snippet"),
+    ("ссылка ссылками ссылки ссылок", "reference citation link"),
+    ("изменение изменения изменился обновился обновление", "change update refresh"),
+    ("сохраняется сохранена сохранён", "save store persist write remember"),
+    ("граф графа графе", "graph"),
+    ("ребро ребра рёбра рёбер", "edge relationship"),
+    ("обход обходит проходит обходить", "traverse walk breadth traversal frontier"),
+    ("входящий входящие исходящий исходящие", "incoming outgoing direction"),
+    ("нормализация нормализуется канонический", "normalize canonical resolve"),
+    ("параметр параметры аргумент аргументы", "parameter argument input"),
+    ("валидация валидирует проверка проверяет", "validate validation"),
+    ("схема схемы", "schema"),
+    ("хеш хэш контрольная сумма", "hash digest checksum"),
+    ("параллельность конкурентность параллельно", "concurrent concurrency parallel"),
+    ("блокировка блокировки блокирует мьютекс", "lock mutex serialize"),
+)
+_STOP = frozenset(
+    """
+    a an is are the if not in to of on from this that and or as it by for with
+    at be was were will should can i we you how why what where who does do
+    which there when any all show me want code file implementation describe
+    как что где зачем почему какой каких какие кто когда это этот эта они
+    происходит нужно можешь хочу покажи расскажи опиши реализован работает
+    через после перед для при если или между все всего когда
+    """.split()
+)
+_IDENTIFIER = re.compile(r"[^\W_]+", re.UNICODE)
+_CAMEL = re.compile(r"([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])")
+_CODE_NAME = re.compile(
+    r"(?<!\w)([A-Za-z_][A-Za-z_0-9]*(?:(?:\.|::)[A-Za-z_][A-Za-z_0-9]*)*)(\(\))?(?!\w)"
+)
+_GO_PACKAGE = re.compile(
+    r"\A\ufeff?(?:\s|//[^\n]*\n|(?>/\*[\s\S]*?\*/))*package[ \t]+([^\W\d]\w*)\b"
+)
+_GO_FUNCTION = re.compile(r"\s*func[ \t]+([^\W\d]\w*)[ \t]*[\[(]")
+_CYRILLIC = re.compile(r"^[а-я]+$")
+_DOC_SCHEMA_VERSION = "5"
+_RUST_SCOPE_VERSION = "1"
+_MODES = frozenset(
+    {
+        "explain",
+        "implementation",
+        "review",
+        "impact",
+        "research",
+        "debug",
+        "refactor",
+        "planning",
+    }
+)
+
+
+def _stem(token: str) -> str:
+    token = token.casefold().replace("ё", "е")
+    if _CYRILLIC.fullmatch(token):
+        for suffix in (
+            "ениями",
+            "аниями",
+            "ение",
+            "ения",
+            "ами",
+            "ями",
+            "ого",
+            "ему",
+            "ость",
+            "ыми",
+            "ими",
+            "ать",
+            "ять",
+            "ить",
+            "ают",
+            "яет",
+            "ется",
+            "утся",
+            "ой",
+            "ый",
+            "ая",
+            "ие",
+            "ий",
+            "ом",
+            "ов",
+            "ах",
+            "ам",
+            "а",
+            "я",
+            "ы",
+            "и",
+            "у",
+            "ю",
+            "е",
+            "о",
+        ):
+            if token.endswith(suffix) and len(token) - len(suffix) >= 4:
+                return token[: -len(suffix)]
+    elif token.isascii():
+        if len(token) > 4 and token.endswith(("ies", "ied")):
+            return token[:-3] + "y"
+        if len(token) > 5 and token.endswith(("sses", "ches", "shes", "xes")):
+            token = token[:-2]
+        elif (
+            len(token) > 4
+            and token.endswith("s")
+            and not token.endswith(("ss", "us", "is"))
+        ):
+            token = token[:-1]
+        if len(token) > 6 and token.endswith("ation"):
+            token = token[:-3]
+        elif len(token) > 5 and token.endswith(("ing", "ed")):
+            token = token[:-3] if token.endswith("ing") else token[:-2]
+            if len(token) > 3 and token[-1] == token[-2] and token[-1] in "bdgmnprst":
+                token = token[:-1]
+        if len(token) > 4 and token.endswith("e") and token[-2] not in "aeiou":
+            token = token[:-1]
+    return token
+
+
+@lru_cache(maxsize=16384)
+def _word_terms(word):
+    split = _CAMEL.sub(lambda m: " ".join(group for group in m.groups() if group), word)
+    whole = (_stem(word),) if split != word else ()
+    return whole + tuple(
+        _stem(part) for part in split.split() if len(part) >= 2 and not part.isdigit()
+    )
+
+
+def _terms(text: str):
+    for word in _IDENTIFIER.findall(text):
+        # Large literals are rare and do not belong in the permanent token cache.
+        if len(word) <= 120:
+            yield from _word_terms(word)
+        else:
+            yield from _word_terms.__wrapped__(word)
+
+
+_STOP = frozenset(_stem(token) for token in _STOP)
+_ALIASES = tuple(
+    (frozenset(_terms(russian)), frozenset(_terms(english)))
+    for russian, english in _CONCEPTS
+)
+
+
+_BINARY_WIDTH = re.compile(
+    r"(?<!\w)(\d{1,3})[\s\-‐‑–]*(бит(?:а|ов|н\w*)?|байт(?:а|ов|н\w*)?|bits?|bytes?)\b"
+)
+_BYTE_COMPOUND = re.compile(r"\b(одно|двух|трех|четырех|восьми)[\-‐‑–]?байт")
+_BYTE_COUNTS = {"одно": 1, "двух": 2, "трех": 3, "четырех": 4, "восьми": 8}
+
+
+def _binary_terms(query):
+    """Match prose about binary widths to common integer and float type spellings."""
+    text = query.casefold().replace("ё", "е")
+    widths = {
+        int(value) * (8 if unit.startswith(("байт", "byte")) else 1)
+        for value, unit in _BINARY_WIDTH.findall(text)
+    }
+    widths.update(8 * _BYTE_COUNTS[word] for word in _BYTE_COMPOUND.findall(text))
+    if re.search(r"\b(?:один\s+байт|one\s+byte)\b", text):
+        widths.add(8)
+    if re.search(r"\bплавающ\w*|\bfloating\b", text):
+        if re.search(r"\bодинарн\w*|\bsingle\b", text):
+            widths.add(32)
+        if re.search(r"\bдвойн\w*|\bdouble\b", text):
+            widths.add(64)
+        prefixes = ("f",)
+    elif re.search(r"\bбеззнаков\w*|\bunsigned\b", text):
+        prefixes = ("u",)
+    elif re.search(r"\bзнаков\w*|\bsigned\b", text):
+        prefixes = ("i",)
+    else:
+        prefixes = ("u", "i")
+    for width in sorted(widths & {8, 16, 24, 32, 48, 64, 128}):
+        for prefix in prefixes:
+            yield f"{prefix}{width}", 0.88 / len(prefixes)
+
+
+def _query_terms(query: str) -> dict[str, float]:
+    direct = {term: 1.0 for term in _terms(query[:8192]) if term not in _STOP}
+    fallback = dict.fromkeys(_terms(query[:8192]), 1.0)
+    if not direct:
+        return dict(list(fallback.items())[:96])
+    expanded = dict(direct)
+    for term, weight in _binary_terms(query[:8192]):
+        expanded.setdefault(term, weight)
+    for russian, english in _ALIASES:
+        if direct.keys() & russian:
+            for term in sorted(english):
+                expanded.setdefault(term, 0.52)
+        if direct.keys() & english:
+            for term in sorted(english):
+                expanded.setdefault(term, 0.38)
+            for term in sorted(russian):
+                expanded.setdefault(term, 0.25)
+    return dict(list(expanded.items())[:96])
+
+
+def _prepared_query(query):
+    from .translation import expand
+
+    translated = expand(query, os.environ.get("GREPHOPPER_TRANSLATE_DIR"))
+    terms = _query_terms(query)
+    if translated:
+        for term, weight in _query_terms(translated).items():
+            terms.setdefault(term, 0.82 * weight)
+    return dict(list(terms.items())[:96]), translated
+
+
+def _mentioned_identifiers(query):
+    identifiers = {}
+    for match in _CODE_NAME.finditer(query[:8192]):
+        identifier, call = match.groups()
+        start, end = match.span()
+        quoted = start > 0 and query[start - 1] == "`" and query[end : end + 1] == "`"
+        if not (
+            call
+            or quoted
+            or _CAMEL.search(identifier)
+            or "_" in identifier
+            or "." in identifier
+            or "::" in identifier
+        ):
+            continue
+        owner, _, name = identifier.replace("::", ".").rpartition(".")
+        identifiers[owner, name] = None
+        if len(identifiers) == 8:
+            break
+    return identifiers
+
+
+_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS retrieval_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS retrieval_docs (
+        id TEXT PRIMARY KEY, repo TEXT NOT NULL, path TEXT NOT NULL, digest TEXT NOT NULL,
+        name TEXT NOT NULL, kind TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
+        summary TEXT NOT NULL, description TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS retrieval_pending(repo TEXT,path TEXT,PRIMARY KEY(repo,path)) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS retrieval_scopes(id TEXT PRIMARY KEY, owner TEXT NOT NULL)""",
+    """CREATE INDEX IF NOT EXISTS retrieval_docs_path ON retrieval_docs(repo, path, start)""",
+    """CREATE TABLE IF NOT EXISTS retrieval_terms (
+        term TEXT NOT NULL, id TEXT NOT NULL, weight REAL NOT NULL, PRIMARY KEY(term, id)
+    ) WITHOUT ROWID""",
+    """CREATE INDEX IF NOT EXISTS retrieval_terms_id ON retrieval_terms(id)""",
+    """CREATE TABLE IF NOT EXISTS retrieval_vectors (
+        provider TEXT NOT NULL, id TEXT NOT NULL, vector BLOB NOT NULL,
+        PRIMARY KEY(provider, id)
+    ) WITHOUT ROWID""",
+)
+
+_COLUMNS = "id, repo, path, name, kind, start, end, summary, description"
+
+
+@contextmanager
+def _savepoint(db: sqlite3.Connection):
+    db.execute("SAVEPOINT grephopper_retrieval")
+    try:
+        yield
+    except BaseException:
+        db.execute("ROLLBACK TO grephopper_retrieval")
+        raise
+    finally:
+        db.execute("RELEASE grephopper_retrieval")
+
+
+def _field_weights(name: str, path: str, summary: str, body: str) -> dict[str, float]:
+    combined = Counter()
+    for text, weight in ((name, 4.5), (path, 1.7), (summary, 2.4), (body, 0.85)):
+        field = Counter(
+            term for term in _terms(text) if term not in _STOP and len(term) <= 120
+        )
+        if not field:
+            continue
+        normalization = 0.34 if weight == 0.85 else 0.12
+        length_penalty = 1.0 + normalization * math.log1p(sum(field.values()) / 30)
+        for term, count in field.items():
+            combined[term] += weight * (1.0 + math.log(min(8, count))) / length_penalty
+    return combined
+
+
+def _owners(db, repo, path, *, lines=None):
+    """Resolve Rust impl owners and other enclosing scopes from the same file."""
+    stack = []
+    owners = {}
+    rust_impls = {}
+    if PurePosixPath(path).suffix.lower() == ".rs":
+        from .index import _rust_impl_owners
+
+        rust_impls = _rust_impl_owners(
+            _source_lines(db, repo, path) if lines is None else lines
+        )
+    for row in db.execute(
+        "SELECT id,name,kind,start,end FROM symbols WHERE repo=? AND path=? ORDER BY start,end DESC,name",
+        (repo, path),
+    ):
+        if row["kind"] in {"chunk", "file", "section"}:
+            continue
+        while stack and (
+            stack[-1]["end"] < row["end"]
+            or (stack[-1]["start"] == row["start"] and stack[-1]["end"] == row["end"])
+        ):
+            stack.pop()
+        rust_owner = rust_impls.get((row["start"], row["name"]))
+        if rust_owner and row["kind"] in {"function", "method"}:
+            owners[row["id"]] = rust_owner
+        elif stack:
+            owners[row["id"]] = ".".join(parent["name"] for parent in stack)
+        stack.append(row)
+    return owners
+
+
+def prepare_postings(db: sqlite3.Connection) -> None:
+    """Refresh lexical data before a query or publication of a read-only index."""
+    if isinstance(db, PublishedIndex):
+        return
+    with _savepoint(db):
+        for statement in _SCHEMA:
+            db.execute(statement)
+        db.execute("CREATE INDEX IF NOT EXISTS retrieval_name ON retrieval_docs(name)")
+        annotations = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='annotations'"
+            ).fetchone()
+            is not None
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS retrieval_vector_symbol ON retrieval_vectors(id)"
+        )
+        meta = dict(db.execute("SELECT key,value FROM retrieval_meta"))
+        if meta.get("schema") != _DOC_SCHEMA_VERSION or meta.get("annotations") != str(
+            annotations
+        ):
+            for table in ("files", "symbols", "annotations"):
+                for event in ("INSERT", "DELETE", "UPDATE"):
+                    db.execute(
+                        f"DROP TRIGGER IF EXISTS retrieval_dirty_{table}_{event}"
+                    )
+            for table in (
+                "retrieval_pending",
+                "retrieval_scopes",
+                "retrieval_terms",
+                "retrieval_vectors",
+                "retrieval_docs",
+            ):
+                db.execute(f"DELETE FROM {table}")
+            db.execute("INSERT INTO retrieval_pending SELECT repo,path FROM files")
+            db.executemany(
+                "INSERT OR REPLACE INTO retrieval_meta VALUES (?,?)",
+                [("schema", _DOC_SCHEMA_VERSION), ("annotations", str(annotations))],
+            )
+        if meta.get("rust_scopes") != _RUST_SCOPE_VERSION:
+            db.execute(
+                """INSERT OR IGNORE INTO retrieval_pending
+                   SELECT repo,path FROM files WHERE lower(path) LIKE '%.rs'"""
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO retrieval_meta VALUES ('rust_scopes',?)",
+                (_RUST_SCOPE_VERSION,),
+            )
+        _watch_tables(db, annotations)
+        projection = "COALESCE(a.description, '')" if annotations else "''"
+        join = (
+            "LEFT JOIN annotations a ON a.symbol_id=s.id AND a.digest=f.digest"
+            if annotations
+            else ""
+        )
+        pending = db.execute("SELECT repo,path FROM retrieval_pending").fetchall()
+        for key in pending:
+            # A parent declaration can change how every nested symbol is indexed.
+            ids = "SELECT id FROM retrieval_docs WHERE repo=? AND path=?"
+            for table in ("retrieval_terms", "retrieval_vectors", "retrieval_scopes"):
+                db.execute(f"DELETE FROM {table} WHERE id IN ({ids})", key)
+            db.execute("DELETE FROM retrieval_docs WHERE repo=? AND path=?", key)
+        # Remove old symbol IDs before reinserting them at a different path.
+        for key in pending:
+            changed = db.execute(
+                f"""SELECT s.*,f.digest,{projection} AS description
+                FROM symbols s JOIN files f ON s.repo=f.repo AND s.path=f.path
+                {join} WHERE s.repo=? AND s.path=? ORDER BY s.start""",
+                key,
+            ).fetchall()
+            if not changed:
+                continue
+            lines = _source_lines(db, *key)
+            owners = _owners(db, *key, lines=lines)
+            _index_file(db, key, changed, lines, owners)
+        db.execute("DELETE FROM retrieval_pending")
+
+
+def _index_file(db, key, changed, lines, owners):
+    for row in changed:
+        start, end = max(row["start"], 1), max(row["start"], row["end"])
+        if row["kind"] == "chunk":
+            body = "\n".join(lines[start - 1 : end])
+        else:
+            # Bound index work for broad symbols covering entire files.
+            body = "\n".join(lines[start - 1 : min(end, start + 599)])[:24000]
+        summary = row["summary"] or ""
+        description = row["description"]
+        owner = owners.get(row["id"], "")
+        if owner:
+            db.execute("INSERT INTO retrieval_scopes VALUES (?,?)", (row["id"], owner))
+        weights = _field_weights(
+            row["name"],
+            row["path"] + " " + owner,
+            summary + " " + description[:6000],
+            body,
+        )
+        if row["kind"] == "chunk":
+            # Unstructured text can mention many concepts without implementing them.
+            weights = {term: weight * 0.38 for term, weight in weights.items()}
+        db.execute(
+            """INSERT OR REPLACE INTO retrieval_docs
+                   (id, repo, path, digest, name, kind, start, end, summary, description)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                row["id"],
+                *key,
+                row["digest"],
+                row["name"],
+                row["kind"],
+                row["start"],
+                row["end"],
+                summary,
+                description,
+            ),
+        )
+        db.executemany(
+            "INSERT INTO retrieval_terms (term, id, weight) VALUES (?, ?, ?)",
+            ((term, row["id"], weight) for term, weight in weights.items()),
+        )
+
+
+def _watch_tables(db: sqlite3.Connection, annotations: bool) -> None:
+    tables = ["symbols", "files"] + (["annotations"] if annotations else [])
+    for table in tables:
+        for event, versions in (
+            ("INSERT", ["NEW"]),
+            ("DELETE", ["OLD"]),
+            ("UPDATE", ["OLD", "NEW"]),
+        ):
+            statements = []
+            if table == "symbols" and event == "INSERT":
+                # SQLite REPLACE may remove the previous row without firing DELETE.
+                statements.append(
+                    "INSERT INTO retrieval_pending SELECT repo,path FROM retrieval_docs WHERE id=NEW.id ON CONFLICT DO NOTHING;"
+                )
+            for version in versions:
+                if table == "annotations":
+                    source = (
+                        f"SELECT repo,path FROM symbols WHERE id={version}.symbol_id"
+                    )
+                else:
+                    source = f"VALUES ({version}.repo,{version}.path)"
+                statements.append(
+                    f"INSERT INTO retrieval_pending {source} ON CONFLICT DO NOTHING;"
+                )
+            db.execute(f"""CREATE TRIGGER IF NOT EXISTS retrieval_dirty_{table}_{event}
+                AFTER {event} ON {table} BEGIN {" ".join(statements)} END""")
+
+
+def _source_lines(db: sqlite3.Connection, repo: str, path: str) -> list[str]:
+    row = db.execute(
+        "SELECT body FROM files WHERE repo=? AND path=?", (repo, path)
+    ).fetchone()
+    return physical_lines(row[0]) if row is not None else []
+
+
+def _scope(repos: Collection[str] | None, column: str = "d.repo") -> tuple[str, tuple]:
+    if repos is None:
+        return "", ()
+    params = tuple(sorted(set(repos)))
+    if not params:
+        return " AND 0", ()
+    placeholders = ",".join("?" for _ in params)
+    return f" AND {column} IN ({placeholders})", params
+
+
+def _namespace_matches(source_lines, owner, row):
+    path = PurePosixPath(row["path"])
+    parts = tuple(owner.split("."))
+    if path.suffix == ".go":
+        if len(parts) != 1:
+            return False
+        lines = source_lines(row["repo"], row["path"])
+        start = row["start"] - 1
+        if not 0 <= start < len(lines):
+            return False
+        declaration = _GO_FUNCTION.match(lines[start])
+        if not declaration or declaration[1] != row["name"]:
+            return False
+        package = _GO_PACKAGE.match("\n".join(lines[:start]))
+        return package is not None and package[1] == owner
+    if path.suffix not in {".py", ".pyi"}:
+        return False
+    package = path.parent.parts
+    module = package if path.stem == "__init__" else (*package, path.stem)
+    if parts == module[-len(parts) :]:
+        return True
+    if parts != package[-len(parts) :]:
+        return False
+    # A package member can be defined in a submodule and re-exported explicitly.
+    initializer = (path.parent / ("__init__" + path.suffix)).as_posix()
+    source = "\n".join(source_lines(row["repo"], initializer))
+    try:
+        imports = ast.parse(source).body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    return any(
+        isinstance(node, ast.ImportFrom)
+        and node.level == 1
+        and node.module == path.stem
+        and any(
+            alias.name == row["name"] and alias.asname in {None, row["name"]}
+            for alias in node.names
+        )
+        for node in imports
+    )
+
+
+def _identifier_matches(db, owner, name, scope, args):
+    candidates = db.execute(
+        f"""SELECT d.id,d.repo,d.path,d.name,d.kind,d.start,o.owner
+            FROM retrieval_docs d LEFT JOIN retrieval_scopes o ON o.id=d.id
+            WHERE d.name=? {scope} ORDER BY d.repo,d.path,d.start""",
+        (name, *args),
+    )
+    if not owner:
+        yield from ((row["id"], "") for row in candidates)
+        return
+
+    top_level = []
+    lexical_repos = set()
+    for row in candidates:
+        lexical_owner = row["owner"]
+        if lexical_owner and ("." + lexical_owner).endswith("." + owner):
+            lexical_repos.add(row["repo"])
+            yield row["id"], ""
+        elif not lexical_owner and row["kind"] == "function":
+            top_level.append(row)
+
+    @lru_cache(maxsize=8)
+    def source_lines(repo, path):
+        return _source_lines(db, repo, path)
+
+    for row in top_level:
+        if row["repo"] not in lexical_repos and _namespace_matches(
+            source_lines, owner, row
+        ):
+            yield row["id"], f"{owner}.{name}"
+
+
+def _lexical(db, terms, repos, pool):
+    if not terms:
+        return {}, {}
+    scope, values = _scope(repos)
+    placeholders = ",".join("?" for _ in terms)
+    total = db.execute(
+        f"SELECT count(*) FROM retrieval_docs d WHERE 1 {scope}", values
+    ).fetchone()[0]
+    join = "JOIN retrieval_docs d ON p.id=d.id" if repos is not None else ""
+    matches = db.execute(
+        f"""SELECT p.term, count(*) FROM retrieval_terms p {join}
+            WHERE p.term IN ({placeholders}) {scope} GROUP BY p.term""",
+        (*terms, *values),
+    )
+    weights = [
+        (term, terms[term] * (0.25 + math.log1p((total - count + 0.5) / (count + 0.5))))
+        for term, count in matches
+    ]
+    if not weights:
+        return {}, {}
+    weighted_terms = ",".join("(?,?)" for _ in weights)
+    params = tuple(value for pair in weights for value in pair)
+    hits = db.execute(
+        f"""WITH q(term, weight) AS (VALUES {weighted_terms})
+            SELECT p.id, sum(p.weight * q.weight) AS score, group_concat(p.term) AS matched
+            FROM q CROSS JOIN retrieval_terms p ON q.term=p.term {join}
+            WHERE 1 {scope} GROUP BY p.id ORDER BY score DESC,p.id LIMIT ?""",
+        (*params, *values, pool),
+    ).fetchall()
+    if not hits:
+        return {}, {}
+    peak = hits[0]["score"]
+    matched = {hit["id"]: sorted(hit["matched"].split(",")) for hit in hits}
+    scores = {
+        hit["id"]: (
+            hit["score"] / peak,
+            ["lexical: " + ", ".join(matched[hit["id"]][:12])],
+        )
+        for hit in hits
+    }
+    return scores, matched
+
+
+class EmbeddingProvider(Protocol):
+    """Provide equivalent document and query embeddings from a versioned model."""
+
+    identity: str
+
+    def embed(self, texts: Sequence[str]) -> Sequence[Sequence[float]]: ...
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class OllamaEmbeddingProvider:
+    """Optional embedding client that sends data only to a loopback Ollama endpoint."""
+
+    def __init__(self, model: str, url: str = "http://127.0.0.1:11434"):
+        target = urlsplit(url)
+        if (
+            target.scheme != "http"
+            or target.hostname not in ("127.0.0.1", "::1")
+            or target.path not in ("", "/")
+            or target.username
+            or target.password
+            or target.query
+            or target.fragment
+        ):
+            raise ValueError(
+                "GREPHOPPER_OLLAMA_URL must be an HTTP loopback origin using 127.0.0.1 or [::1]"
+            )
+        self.identity = f"ollama:{target.netloc}:{model}"
+        self._model = model
+        self._endpoint = f"http://{target.netloc}/api/embed"
+        self._opener = build_opener(ProxyHandler({}), _NoRedirect())
+
+    def embed(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
+        data = json.dumps(
+            {"model": self._model, "input": list(texts), "truncate": True}
+        ).encode()
+        request = Request(
+            self._endpoint, data=data, headers={"Content-Type": "application/json"}
+        )
+        try:
+            with self._opener.open(request, timeout=30) as response:
+                raw = response.read(32 * 1024 * 1024 + 1)
+            if len(raw) > 32 * 1024 * 1024:
+                raise ValueError("embedding response exceeded 32 MiB")
+            return json.loads(raw)["embeddings"]
+        except (URLError, OSError, TypeError, KeyError, ValueError) as exc:
+            raise ValueError(
+                f"Ollama embedding request failed ({type(exc).__name__})"
+            ) from exc
+
+
+def configured_embeddings() -> EmbeddingProvider | None:
+    directory = os.environ.get("GREPHOPPER_E5_DIR", "").strip()
+    if directory:
+        from .vectors import local_e5
+
+        return local_e5(directory)
+    model = os.environ.get("GREPHOPPER_EMBED_MODEL", "").strip()
+    if not model:
+        return None
+    return OllamaEmbeddingProvider(
+        model, os.environ.get("GREPHOPPER_OLLAMA_URL", "http://127.0.0.1:11434")
+    )
+
+
+def _query_embeddings(db):
+    if not isinstance(db, PublishedIndex):
+        return configured_embeddings()
+    # Branch queries only use the local model and already published vectors.
+    # Even a broken model installation must leave text and graph available.
+    if os.environ.get("GREPHOPPER_E5_DIR", "").strip():
+        try:
+            return configured_embeddings()
+        except Exception:
+            return None
+
+
+def _normalize(raw: Sequence[float]) -> tuple[float, ...]:
+    if not 1 <= len(raw) <= 8192:
+        raise ValueError("Embedding dimensions must be in the range 1 through 8192")
+    values = tuple(float(value) for value in raw)
+    norm = math.hypot(*values)
+    if not norm or not math.isfinite(norm):
+        raise ValueError("Embedding values must be finite and have a nonzero norm")
+    return tuple(value / norm for value in values)
+
+
+def _embedding_text(db, row):
+    body = _source_lines(db, row["repo"], row["path"])
+    start = max(row["start"], 1)
+    # Keep leading Rust attributes in citations without displacing declaration prose.
+    if row["path"].lower().endswith(".rs") and row["kind"] not in {"chunk", "file"}:
+        while start < min(row["end"], len(body)) and body[
+            start - 1
+        ].lstrip().startswith("#["):
+            start += 1
+    excerpt = "\n".join(body[start - 1 : min(row["end"], start + 79)])[:4000]
+    # Natural-language encoders benefit from prose before syntax-heavy bodies.
+    words = re.sub(r"([a-z])([A-Z])", r"\1 \2", row["name"]).replace("_", " ").strip()
+    summary = row["summary"].strip()
+    description = row["description"].strip()
+    prose = " ".join((description, summary)).strip()
+    context = row["path"].rsplit("/", 1)[-1].split(".")[0].replace("_", " ")
+    owner = db.execute(
+        "SELECT owner FROM retrieval_scopes WHERE id=?", (row["id"],)
+    ).fetchone()
+    if owner:
+        context = owner[0] + ", " + context
+    comments = " ".join(
+        line.strip().lstrip("#/ ")
+        for line in physical_lines(excerpt)
+        if line.strip().startswith(("#", "//"))
+    )
+    # Retain short behavioral cues from the implementation even when a useful
+    # docstring exists. Preserve prose first under the model's input limit.
+    words_in_body = dict.fromkeys(
+        token for token in _terms(excerpt) if token not in _STOP and len(token) <= 40
+    )
+    actions = " ".join(words_in_body)[:650]
+    return f"{words} ({context}). {prose} {comments[:500]}\n{row['name']} {actions}"
+
+
+def _cache_vectors(db, provider, batch, dimensions=None):
+    new = 0
+    for offset in range(0, len(batch), 16):
+        chunk = batch[offset : offset + 16]
+        vectors = provider.embed([_embedding_text(db, row) for row in chunk])
+        if len(vectors) != len(chunk):
+            raise ValueError(
+                "Embedding provider returned an unexpected number of document vectors"
+            )
+        prepared = []
+        for row, vector in zip(chunk, vectors, strict=True):
+            normalized = _normalize(vector)
+            if dimensions is None:
+                dimensions = len(normalized)
+            if len(normalized) != dimensions:
+                raise ValueError("Embedding provider returned inconsistent dimensions")
+            prepared.append(
+                (
+                    provider.identity,
+                    row["id"],
+                    struct.pack(f"<{dimensions}f", *normalized),
+                )
+            )
+        with _savepoint(db):
+            cursor = db.executemany(
+                "INSERT OR IGNORE INTO retrieval_vectors VALUES (?, ?, ?)", prepared
+            )
+            new += cursor.rowcount
+    return new
+
+
+def prewarm(db: sqlite3.Connection, limit: int = 1000) -> dict:
+    """Cache embeddings for up to limit uncached symbols and report coverage."""
+    if not 1 <= limit <= 10000:
+        raise ValueError("Prewarm limit must be in the range 1 through 10000")
+    provider = configured_embeddings()
+    if provider is None:
+        raise ValueError("Prewarm requires GREPHOPPER_E5_DIR or GREPHOPPER_EMBED_MODEL")
+    prepare_postings(db)
+    sample = db.execute(
+        "SELECT length(vector) FROM retrieval_vectors WHERE provider=? LIMIT 1",
+        (provider.identity,),
+    ).fetchone()
+    dimensions = sample[0] // 4 if sample is not None else None
+    batch = db.execute(
+        """SELECT d.* FROM retrieval_docs d LEFT JOIN retrieval_vectors v
+           ON v.id=d.id AND v.provider=? WHERE v.id IS NULL ORDER BY d.repo,d.path,d.start,d.name,d.id LIMIT ?""",
+        (provider.identity, limit),
+    ).fetchall()
+    new = _cache_vectors(db, provider, batch, dimensions)
+    total = db.execute("SELECT count(*) FROM retrieval_docs").fetchone()[0]
+    covered = db.execute(
+        "SELECT count(*) FROM retrieval_vectors WHERE provider=?",
+        (provider.identity,),
+    ).fetchone()[0]
+    return {
+        "provider": provider.identity,
+        "new": new,
+        "covered": covered,
+        "pending": total - covered,
+        "total": total,
+    }
+
+
+def _fill_query_cache(db, provider, lexical, scope, args, dimensions):
+    missing = f"""SELECT d.* FROM retrieval_docs d LEFT JOIN retrieval_vectors v
+                   ON v.id=d.id AND v.provider=? WHERE v.id IS NULL {scope}"""
+    lexical_ids = tuple(lexical)[:32]
+    priority = []
+    if lexical_ids:
+        placeholders = ",".join("?" for _ in lexical_ids)
+        priority = db.execute(
+            f"{missing} AND d.id IN ({placeholders}) ORDER BY d.id",
+            (provider.identity, *args, *lexical_ids),
+        ).fetchall()
+    # Fill coverage gradually even for queries that have no lexical seed.
+    pending = db.execute(
+        f"{missing} ORDER BY d.id LIMIT 64", (provider.identity, *args)
+    ).fetchall()
+    ordered = {row["id"]: row for row in (*priority, *pending)}
+    batch = list(ordered.values())[:64]
+    _cache_vectors(db, provider, batch, dimensions)
+
+
+def _vector_scores(db, provider, query, lexical, repos, pool, translated=""):
+    variants = [query, translated] if translated else [query]
+    query_vectors = getattr(provider, "embed_query", provider.embed)(variants)
+    if len(query_vectors) != len(variants):
+        raise ValueError(
+            "Embedding provider returned the wrong number of query vectors"
+        )
+    query_vector = _normalize(query_vectors[0])
+    if translated:
+        other = _normalize(query_vectors[1])
+        if len(other) != len(query_vector):
+            raise ValueError("Embedding dimensions changed between query variants")
+        query_vector = _normalize(
+            [
+                source + 1.4 * target
+                for source, target in zip(query_vector, other, strict=True)
+            ]
+        )
+    fmt = struct.Struct(f"<{len(query_vector)}f")
+    scope, args = _scope(repos)
+    if not isinstance(db, PublishedIndex):
+        _fill_query_cache(db, provider, lexical, scope, args, len(query_vector))
+    candidates = []
+    vectors = db.execute(
+        f"""SELECT v.id, v.vector FROM retrieval_vectors v JOIN retrieval_docs d ON d.id=v.id
+            WHERE v.provider=? {scope}""",
+        (provider.identity, *args),
+    )
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    while batch := vectors.fetchmany(1024):
+        if any(len(row["vector"]) != fmt.size for row in batch):
+            raise ValueError(
+                "Embedding dimensions changed. Use a new model identity or rebuild the workspace in a new database."
+            )
+        if np is None:
+            scores = [
+                sum(
+                    left * right
+                    for left, right in zip(query_vector, fmt.unpack(row["vector"]))
+                )
+                for row in batch
+            ]
+        else:
+            matrix = np.frombuffer(
+                b"".join(row["vector"] for row in batch), dtype="<f4"
+            ).reshape(len(batch), -1)
+            scores = (matrix @ np.asarray(query_vector, dtype=np.float32)).tolist()
+        candidates.extend(
+            (score, row["id"])
+            for row, score in zip(batch, scores, strict=True)
+            if score > 0.18
+        )
+    return {
+        symbol_id: score for score, symbol_id in sorted(candidates, reverse=True)[:pool]
+    }
+
+
+def _notes(db, terms, repos):
+    if not terms:
+        return []
+    tables = db.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('notes', 'note_sources')"
+    ).fetchone()[0]
+    if tables != 2:
+        return []
+    rows = db.execute(
+        """SELECT n.id, n.title, n.body, s.repo, s.path, s.digest, f.digest AS current
+           FROM notes n JOIN note_sources s ON s.note_id=n.id
+           LEFT JOIN files f ON f.repo=s.repo AND f.path=s.path
+           WHERE n.status='verified' ORDER BY n.id, s.repo, s.path"""
+    )
+    notes = {}
+    stale = set()
+    for row in rows:
+        if (
+            row["current"] is None
+            or row["current"] != row["digest"]
+            or (repos is not None and row["repo"] not in repos)
+        ):
+            stale.add(row["id"])
+            continue
+        note = notes.setdefault(
+            row["id"],
+            {
+                "id": row["id"],
+                "lookup": {"tool": "memory_detail", "arguments": {"id": row["id"]}},
+                "title": row["title"],
+                "body": row["body"],
+                "sources": [],
+            },
+        )
+        note["sources"].append({key: row[key] for key in ("repo", "path", "digest")})
+    ranked = []
+    for note in notes.values():
+        if note["id"] in stale:
+            continue
+        title_terms = set(_terms(note["title"]))
+        body_terms = set(_terms(note["body"][:12000]))
+        score = sum(
+            weight * (2 * (term in title_terms) + (term in body_terms))
+            for term, weight in terms.items()
+        )
+        if score > 0:
+            ranked.append((score, note))
+    return sorted(ranked, key=lambda pair: (-pair[0], pair[1]["id"]))[:5]
+
+
+def _expand_graph(db, scored, repos):
+    seeds = sorted(scored, key=lambda symbol_id: (-scored[symbol_id][0], symbol_id))[
+        :12
+    ]
+    expansions = {}
+    for symbol_id in seeds:
+        seed_score = scored[symbol_id][0]
+        scope, args = _scope(repos)
+        for here, there in (("src", "dst"), ("dst", "src")):
+            neighbors = db.execute(
+                f"""SELECT e.{there} AS id, e.kind, e.confidence
+                    FROM edges e JOIN retrieval_docs d ON d.id=e.{there}
+                    WHERE e.{here}=? AND e.{there} != ? AND e.confidence >= 0.30 {scope}
+                    ORDER BY e.confidence DESC, e.kind, e.{there} LIMIT 20""",
+                (symbol_id, symbol_id, *args),
+            )
+            for row in neighbors:
+                strength = seed_score * min(row["confidence"], 1.0)
+                if strength > expansions.get(row["id"], (0, ""))[0]:
+                    expansions[row["id"]] = strength, "graph: " + row["kind"]
+    for symbol_id, (strength, reason) in expansions.items():
+        score, reasons = scored.get(symbol_id, (0.0, []))
+        scored[symbol_id] = (
+            score + strength * (0.16 if reasons else 0.43),
+            [*reasons, reason],
+        )
+
+
+def _ambiguous_member(db, names, scope, args):
+    """Bare words can name a top-level function, a member or several overloads."""
+    if not names or len(names) > 8:
+        return False
+    names = sorted(names)
+    marks = ",".join("?" for _ in names)
+    rows = db.execute(
+        f"""SELECT d.name, count(*) AS hits, count(s.owner) AS members
+            FROM retrieval_docs d LEFT JOIN retrieval_scopes s ON d.id=s.id
+            WHERE d.name IN ({marks}) AND d.kind IN ('function','method') {scope}
+            GROUP BY d.name""",
+        (*names, *args),
+    ).fetchall()
+    return bool(rows) and all(row["hits"] > 1 or row["members"] for row in rows)
+
+
+def _rank(
+    db,
+    query,
+    terms,
+    limit,
+    repos,
+    provider,
+    notes,
+    translated="",
+    *,
+    mentioned=(),
+    research_names=None,
+):
+    prepare_postings(db)
+    pool = max(40, min(300, limit * 8))
+    scored, matched = _lexical(db, terms, repos, pool)
+    scope, args = _scope(repos)
+    identifier = query.strip().removesuffix("()").replace("::", ".")
+    owner, _, name = identifier.rpartition(".")
+    identifiers = {(owner, name): "exact identifier"}
+    for pair in mentioned:
+        identifiers.setdefault(pair, "mentioned identifier")
+    anchors = [
+        (symbol_id, qualified, reason)
+        for (owner, name), reason in identifiers.items()
+        for symbol_id, qualified in _identifier_matches(db, owner, name, scope, args)
+    ]
+    if provider is not None:
+        vectors = _vector_scores(db, provider, query, scored, repos, pool, translated)
+        # Without a named target, a lexical outlier (e.g. an option setter)
+        # can mask callers supported by both lists. Use equal reciprocal rank
+        # fusion at the same peak scale, keeping ties and weak cosines intact.
+        balance = (
+            research_names is not None
+            and scored
+            and vectors
+            and not anchors
+            and not any(owner for owner, _ in mentioned)
+            and (bool(mentioned) or _ambiguous_member(db, research_names, scope, args))
+        )
+        previous = None
+        for position, (symbol_id, (score, reasons)) in enumerate(scored.items()):
+            if score != previous:
+                rank = position
+                previous = score
+            lexical = (
+                1.1 / (1 + rank / 60)
+                if balance
+                else 0.55 * score + 0.65 / (1 + rank / 5)
+            )
+            scored[symbol_id] = (lexical, reasons)
+        previous = None
+        for position, (symbol_id, similarity) in enumerate(vectors.items()):
+            if similarity != previous:
+                rank = position
+                previous = similarity
+            score, reasons = scored.get(symbol_id, (0.0, []))
+            confidence = min(1.0, similarity / 0.65)
+            semantic = (
+                confidence * 1.1 / (1 + rank / 60)
+                if balance
+                else confidence / (1 + rank / 5)
+            )
+            scored[symbol_id] = (
+                score + semantic,
+                [*reasons, "embedding: cosine similarity"],
+            )
+    for score, note in notes:
+        for source in note["sources"][:20]:
+            hits = db.execute(
+                """SELECT id FROM retrieval_docs WHERE repo=? AND path=?
+                   ORDER BY start, end-start DESC, id LIMIT 6""",
+                (source["repo"], source["path"]),
+            )
+            for row in hits:
+                value, reasons = scored.get(row["id"], (0, []))
+                if not any(reason.startswith("note: ") for reason in reasons):
+                    reason = f"note: {note['title'][:120]}"
+                    scored[row["id"]] = (
+                        value + min(0.52, score * 0.16),
+                        [*reasons, reason],
+                    )
+    qualified_names = {}
+    for symbol_id, qualified, reason in anchors:
+        if qualified:
+            qualified_names.setdefault(symbol_id, qualified)
+        score, reasons = scored.get(symbol_id, (0.0, []))
+        if reason not in reasons:
+            scored[symbol_id] = (
+                score + (3.0 if reason == "exact identifier" else 1.25),
+                [*reasons, reason],
+            )
+    _expand_graph(db, scored, repos)
+    ids = sorted(
+        scored,
+        key=lambda symbol_id: (
+            "exact identifier" not in scored[symbol_id][1],
+            -scored[symbol_id][0],
+            symbol_id,
+        ),
+    )[:512]
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    records = {
+        row["id"]: dict(row)
+        for row in db.execute(
+            f"SELECT {_COLUMNS} FROM retrieval_docs WHERE id IN ({placeholders})", ids
+        )
+    }
+    for symbol_id, qualified in qualified_names.items():
+        if symbol_id in records:
+            records[symbol_id]["qualified_name"] = qualified
+    for row in db.execute(
+        f"SELECT id,owner FROM retrieval_scopes WHERE id IN ({placeholders})", ids
+    ):
+        hit = records.get(row["id"])
+        if hit:
+            hit["qualified_name"] = row["owner"] + "." + hit["name"]
+    rerank_dir = os.environ.get("GREPHOPPER_RERANK_DIR")
+    if rerank_dir and not any("exact identifier" in scored[s][1] for s in records):
+        from .vectors import local_reranker
+
+        finalists = [s for s in ids if s in records][:24]
+        passages = [_embedding_text(db, records[s]) for s in finalists]
+        logits = local_reranker(rerank_dir).scores(query, passages)
+        for rank, i in enumerate(
+            sorted(range(len(logits)), key=lambda i: (-logits[i], i))
+        ):
+            uid = finalists[i]
+            value, reasons = scored[uid]
+            scored[uid] = (
+                value + 1.15 / (1 + rank / 5),
+                [*reasons, "reranked: local cross-encoder"],
+            )
+    output, chosen_paths = [], Counter()
+    while records and len(output) < limit:
+
+        def diversity_key(symbol_id):
+            row = records[symbol_id]
+            repeats = chosen_paths[(row["repo"], row["path"])]
+            return (
+                "exact identifier" not in scored[symbol_id][1],
+                -scored[symbol_id][0] / (1.0 + 0.05 * repeats),
+                row["path"],
+                row["start"],
+                symbol_id,
+            )
+
+        selected = min(records, key=diversity_key)
+        row = records.pop(selected)
+        score, reasons = scored[selected]
+        output.append(
+            {
+                **row,
+                "score": round(score, 6),
+                "reasons": reasons
+                + (["local Russian-to-English expansion"] if translated else []),
+                "matched_terms": matched.get(selected, []),
+            }
+        )
+        chosen_paths[(row["repo"], row["path"])] += 1
+    return output
+
+
+def search(
+    db: sqlite3.Connection,
+    query: str,
+    limit: int = 10,
+    *,
+    repos: Collection[str] | None = None,
+    embeddings: EmbeddingProvider | None = None,
+) -> list[dict]:
+    """Return ranked symbols from the workspace snapshot and supporting graph edges."""
+    if not query.strip():
+        raise ValueError("Query must not be empty")
+    if not 1 <= limit <= 100:
+        raise ValueError("Search limit must be in the range 1 through 100")
+    terms, translated = _prepared_query(query)
+    return _rank(
+        db,
+        query,
+        terms,
+        limit,
+        repos,
+        embeddings or _query_embeddings(db),
+        _notes(db, terms, repos),
+        translated,
+    )
+
+
+def retrieval_limitations(query: str, hits: list[dict]) -> list[str]:
+    """Describe lexical coverage of candidates without treating rank as confidence."""
+    if not hits:
+        return ["No candidate matched the query."]
+    if any("exact identifier" in hit.get("reasons", ()) for hit in hits):
+        return []
+    identifier = query.strip()
+    if re.fullmatch(r"\w+(?:(?:\.|::)\w+)+(?:\(\))?", identifier):
+        return ["No exact qualified identifier matched. Check the candidate owners."]
+    if re.fullmatch(r"\w+(?:\(\))?", identifier) and (
+        identifier.endswith("()") or "_" in identifier or _CAMEL.search(identifier)
+    ):
+        return ["No exact identifier matched. Check the candidate declaration."]
+    groups = {}
+    for word in _IDENTIFIER.findall(query[:8192]):
+        if any(term not in _STOP for term in _terms(word)):
+            groups.setdefault(word.casefold(), set(_query_terms(word)))
+        if len(groups) >= 96:
+            break
+    if not groups:
+        return ["No distinctive query terms. Verify candidate relevance in source."]
+
+    def missing(hit):
+        matched = set(hit.get("matched_terms", ()))
+        return [word for word, terms in groups.items() if matched.isdisjoint(terms)]
+
+    absent = min(map(missing, hits), key=len)
+    if len(absent) == len(groups):
+        return [
+            "No lexical match for query terms or aliases. Verify candidates in source."
+        ]
+    if absent:
+        words = ", ".join(word[:40] for word in absent[:4])
+        return [
+            f"Partial lexical match. The closest lexical candidate lacks terms or aliases for {words}."
+        ]
+    return []
+
+
+def _tokens(result: dict) -> int:
+    serialized = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    # Conservative engineering estimate for mixed prose and code without a tokenizer.
+    return (len(serialized.encode("utf-8")) + 2) // 3
+
+
+def _fits(result: dict, budget: int) -> bool:
+    # Reserve enough digits to serialize the final estimate at this budget.
+    return _tokens({**result, "estimated_tokens": budget}) <= budget
+
+
+def _uncovered(start, end, used):
+    for lo, hi in sorted(used):
+        if hi < start:
+            continue
+        if lo > end:
+            break
+        if lo > start:
+            yield start, lo - 1
+        start = max(start, hi + 1)
+    if start <= end:
+        yield start, end
+
+
+def _windows(lines, start, end, terms, used, focus=None, diverse=False):
+    # A class and one of its methods may overlap. Spend the remaining budget
+    # on contiguous, previously unseen lines and keep the original coordinates.
+    for lo, hi in _uncovered(start, end, used):
+        prefix = [0.0]
+        occurrences = defaultdict(list)
+        for offset, line in enumerate(lines[lo - 1 : hi]):
+            words = set(_terms(line))
+            score = sum(terms.get(word, 0) for word in words)
+            if focus:
+                for literal in set(focus.findall(line)):
+                    occurrences[literal].append(offset)
+            elif diverse:
+                for term in words & terms.keys():
+                    occurrences[term].append(offset)
+            prefix.append(prefix[-1] + score)
+        yield lo, hi, prefix, occurrences.values()
+
+
+def _implementation_start(lines, hit, *, ignore_stubs=False):
+    import textwrap
+
+    if hit["kind"] not in {"function", "method"} or not hit["path"].endswith(".py"):
+        return None
+    start = hit["start"]
+    source = "\n".join(lines[start - 1 : hit["end"]])
+    try:
+        nodes = ast.parse(textwrap.dedent(source)).body
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    if nodes and isinstance(nodes[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        node = nodes[0]
+        if len(node.body) > 1 and ast.get_docstring(node, clean=False) is not None:
+            statement = node.body[1]
+            if (
+                ignore_stubs
+                and len(node.body) == 2
+                and (
+                    isinstance(statement, ast.Pass)
+                    or isinstance(statement, ast.Expr)
+                    and isinstance(statement.value, ast.Constant)
+                    and statement.value.value is Ellipsis
+                )
+            ):
+                return None
+            return start + statement.lineno - 1
+    return None
+
+
+def _source_excerpt(lines, windows, size, implementation=None, prefer_boundary=False):
+    def candidates():
+        for lo, hi, prefix, occurrences in windows:
+            length = min(size, hi - lo + 1)
+            for offset in range(hi - lo + 2 - length):
+                stop = offset + length
+                coverage = sum(
+                    bisect_left(positions, offset) < bisect_left(positions, stop)
+                    for positions in occurrences
+                )
+                # Award one relevance point for finishing a block after a match.
+                last = lo + stop - 1
+                boundary = (
+                    prefer_boundary
+                    and coverage > 0
+                    and (last == hi or not lines[last].strip())
+                )
+                # Keep the implementation and use spare lines for leading docs.
+                body = (
+                    0
+                    if implementation is None
+                    else min(length, max(0, lo + stop - implementation))
+                )
+                yield (
+                    body,
+                    coverage,
+                    prefix[stop] - prefix[offset] + int(boundary),
+                    length,
+                    -(lo + offset),
+                )
+
+    *_, length, negative_start = max(candidates())
+    first = -negative_start
+    return list(enumerate(lines[first - 1 : first - 1 + length], start=first))
+
+
+def _fit_excerpt(result, evidence, budget, terms, source_fits=None):
+    def fits():
+        return _fits(result, budget) and (
+            source_fits is None or source_fits(result["evidence"][-1])
+        )
+
+    result["evidence"].append(evidence)
+    if fits():
+        return True
+    result["evidence"].pop()
+    if evidence["start"] != evidence["end"]:
+        return False
+    line = evidence["text"]
+    if len(line) < 150:
+        return False
+    first_hit = next(
+        (
+            word.start()
+            for word in _IDENTIFIER.finditer(line)
+            if terms.keys() & set(_terms(word.group()))
+        ),
+        0,
+    )
+    for width in (256, 128, 64):
+        start = min(max(0, first_hit - width // 3), max(0, len(line) - width))
+        end = min(start + width, len(line))
+        shortened = {
+            **evidence,
+            "text": line[start:end],
+            "column_start": start + 1,
+            "column_end": end,
+        }
+        result["evidence"].append(shortened)
+        if fits():
+            return True
+        result["evidence"].pop()
+    return False
+
+
+def _is_test(hit: dict) -> bool:
+    return (
+        any(term in {"test", "spec"} for term in _terms(hit["path"]))
+        or "test" in hit["kind"].casefold()
+    )
+
+
+def _source_anchor(hit):
+    reasons = hit["reasons"]
+    return (
+        hit["kind"] not in {"class", "file", "section", "chunk"}
+        and not _is_test(hit)
+        and any(
+            reason in reasons for reason in ("exact identifier", "mentioned identifier")
+        )
+    )
+
+
+def _research_order(ranked):
+    def supplementary(hit):
+        return (
+            hit["kind"] in {"chunk", "file", "section"}
+            or _is_test(hit)
+            or not {"doc", "docs", "example", "sample", "tutorial"}.isdisjoint(
+                _terms(hit["path"])
+            )
+        )
+
+    if not any(_source_anchor(hit) and not supplementary(hit) for hit in ranked):
+        return sorted(
+            ranked,
+            key=lambda hit: -hit["score"] * (0.55 if supplementary(hit) else 1.0),
+        )
+
+    def priority(hit):
+        reasons = hit["reasons"]
+        supporting = supplementary(hit)
+        return (
+            "exact identifier" not in reasons,
+            "mentioned identifier" not in reasons or supporting,
+            not hit["matched_terms"],
+            -hit["score"] * (0.60 if supporting else 1.0),
+        )
+
+    return sorted(ranked, key=priority)
+
+
+def _behavior_order(ranked):
+    """Prefer implementations with several clues when no declaration was named."""
+
+    def supporting(hit):
+        return (
+            _is_test(hit)
+            or hit["path"].endswith((".d.ts", ".pyi"))
+            or hit["name"].startswith("test_")
+            or hit["kind"] in {"chunk", "section", "file"}
+        )
+
+    if any(
+        "exact identifier" in hit["reasons"]
+        or (_source_anchor(hit) and not supporting(hit))
+        for hit in ranked
+    ):
+        return ranked
+
+    def relevance(hit):
+        # A name alone can dominate both retrieval channels. Bound the
+        # coverage bonus so a long file cannot win by term count alone.
+        score = hit["score"] * (1 + 0.16 * min(8, len(hit["matched_terms"])))
+        if supporting(hit):
+            # A one-line stub is weak evidence. Short production functions,
+            # on the other hand, often contain the entire answer.
+            score *= 0.045 if hit["end"] - hit["start"] < 2 else 0.1
+        if hit["kind"] in {"class", "interface"}:
+            score *= 0.62
+        return score
+
+    return sorted(ranked, key=relevance, reverse=True)
+
+
+def _include_delegate_check(db, ranked):
+    """Keep the one direct implementation of a short named wrapper in view."""
+    if not ranked or not _source_anchor(ranked[0]):
+        return
+    root = ranked[0]
+    if root["end"] - root["start"] >= 16 or any(
+        _source_anchor(hit) for hit in ranked[1:]
+    ):
+        return
+    parent = root
+    for depth in (1, 2):
+        # A second hop is useful for a compact leaf check, not an arbitrary
+        # branch of the call graph. Do not guess between multiple candidates.
+        local_leaf = (
+            ""
+            if depth == 1
+            else """
+            AND d.path=? AND d.end-d.start<16
+            AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.src=d.id AND lower(e.kind)='calls')
+        """
+        )
+        args = (parent["id"], root["repo"])
+        if depth == 2:
+            args += (parent["path"],)
+        targets = db.execute(
+            f"""SELECT {_COLUMNS} FROM retrieval_docs d
+                WHERE d.id IN (SELECT dst FROM edges WHERE src=?
+                               AND lower(kind)='calls' AND confidence>=0.6)
+                AND d.repo=? AND d.kind IN ('function','method')
+                {local_leaf} LIMIT 2""",
+            args,
+        ).fetchall()
+        if len(targets) != 1:
+            break
+        target = targets[0]
+        if _is_test(target) or any(t["id"] == target["id"] for t in ranked[:depth]):
+            break
+        hit = next((h for h in ranked if h["id"] == target["id"]), None)
+        # Leave an already prominent direct call in its original position.
+        if depth == 1 and hit in ranked[2:5]:
+            break
+        if hit:
+            ranked.remove(hit)
+        else:
+            hit = {
+                **target,
+                "score": 0.0,
+                "matched_terms": [],
+                "reasons": ["graph: calls"],
+            }
+        ranked.insert(depth, hit)
+        del ranked[32:]
+        parent = hit
+
+
+def _cited_excerpt(hit, digest, snippet):
+    return {
+        "repo": hit["repo"],
+        "path": hit["path"],
+        "start": snippet[0][0],
+        "end": snippet[-1][0],
+        "digest": digest,
+        "symbol": hit["name"],
+        **(
+            {"qualified_name": hit["qualified_name"]} if "qualified_name" in hit else {}
+        ),
+        "kind": hit["kind"],
+        "text": "\n".join(line for _, line in snippet),
+        "reasons": hit["reasons"],
+    }
+
+
+def _reserve_named_sources(db, ranked, budget, source_cost):
+    """Reserve room for small definitions explicitly named alongside the first one."""
+    reserved = {}
+    seen = {ranked[0].get("qualified_name", ranked[0]["name"])}
+    for hit in ranked[1:]:
+        if not _source_anchor(hit):
+            continue
+        name = hit.get("qualified_name", hit["name"])
+        if name in seen:
+            continue
+        path = hit["repo"], hit["path"]
+        row = db.execute(
+            "SELECT digest, body FROM files WHERE repo=? AND path=?", path
+        ).fetchone()
+        if row is None:
+            continue
+        lines = physical_lines(row["body"])
+        start, end = hit["start"], hit["end"]
+        if not 1 <= start <= end <= len(lines) or end - start >= 16:
+            continue
+        snippet = list(enumerate(lines[start - 1 : end], start=start))
+        excerpt = _cited_excerpt(hit, row["digest"], snippet)
+        if source_cost is not None:
+            excerpt["symbol_id"] = hit["id"]
+        tokens = _tokens(excerpt) + 1
+        source_bytes = source_cost(excerpt) if source_cost is not None else 0
+        if tokens <= budget // 5 and source_bytes <= budget // 3:
+            reserved[hit["id"]] = (tokens, source_bytes)
+            seen.add(name)
+            if len(reserved) == 2:
+                break
+    return reserved
+
+
+def _line_budget(hit, source_cost, allowance):
+    # Charge the longest possible line number. Each complete line, including
+    # the last, then costs its UTF-8 length plus one byte.
+    return allowance - source_cost({**hit, "start": hit["end"], "text": ""}) + 1
+
+
+def _branch_excerpt(lines, hit, terms, room, required=None, *, tokenize=None):
+    from .packing import window
+
+    start, end = hit["start"], hit["end"]
+    if not 1 <= start <= end <= len(lines) or end - start > 1024 or room < 1:
+        return None
+    if sum(len(s.encode()) + 1 for s in lines[start - 1 : end]) <= room:
+        return list(enumerate(lines[start - 1 : end], start))
+    start = _implementation_start(lines, hit, ignore_stubs=True) or start
+    return window(
+        lines,
+        start,
+        end,
+        room,
+        terms,
+        tokenize or _terms,
+        path=hit["path"],
+        required=required,
+        avoid_continuation=tokenize is not None,
+    )
+
+
+def _links(db, ranked, *, rerank, named):
+    eligible = [
+        h
+        for h in ranked[: 32 if rerank else 10]
+        if h["kind"] in {"function", "method", "class"}
+        and not _is_test(h)
+        and not h["path"].endswith((".d.ts", ".pyi"))
+    ]
+    if len(eligible) < 2 or not rerank and eligible[0] is not ranked[0]:
+        return
+    callers = eligible if rerank else eligible[:1]
+    if named:
+        # A class or test can also be explicitly requested. It must not be
+        # displaced by two lower-ranked functions.
+        if named != [ranked[0]] or eligible[0] is not ranked[0]:
+            return
+        callers = eligible[:1]
+    for caller in callers:
+        if caller["kind"] == "class" or (
+            not _source_anchor(caller)
+            and not caller.get("qualified_name")
+            and any(
+                h is not caller
+                and h["name"] == caller["name"]
+                and (
+                    not rerank
+                    or len(h["matched_terms"]) >= len(caller["matched_terms"])
+                )
+                for h in eligible
+            )
+        ):
+            continue
+        targets = {
+            row[0]
+            for row in db.execute(
+                """SELECT min(d.id) FROM edges e JOIN retrieval_docs d ON d.id=e.dst
+                   WHERE e.src=? AND lower(e.kind)='calls' AND e.confidence>=0.6
+                   AND d.repo=? GROUP BY d.name HAVING count(DISTINCT d.id)=1""",
+                (caller["id"], caller["repo"]),
+            )
+        }
+        for target in eligible:
+            if (
+                target["id"] not in targets
+                or target["repo"] != caller["repo"]
+                or target["name"] == caller["name"]
+            ):
+                continue
+            if (
+                target["path"] == caller["path"]
+                and target["start"] <= caller["end"]
+                and caller["start"] <= target["end"]
+            ):
+                continue
+            if min(h["end"] - h["start"] for h in (caller, target)) >= 32:
+                continue
+            yield caller, target
+
+
+def _joint_sources(
+    db, ranked, terms, source_cost, budget, read, *, question=None, accept=None
+):
+    """Select a complete direct call without changing the research ranking."""
+    from . import pair_rank
+    from .packing import call_site
+
+    rerank = question is not None
+    named = []
+    if rerank:
+        terms, tokenize = pair_rank.features(question, terms, _terms)
+        identifiers = {
+            part
+            for m in _CODE_NAME.finditer(question[:8192])
+            for part in re.split(r"\.|::", m[1])
+        }
+        named = [
+            h
+            for i, h in enumerate(ranked)
+            if (
+                i == 0
+                and (
+                    "exact identifier" in h["reasons"]
+                    or "mentioned identifier" in h["reasons"]
+                    or h["name"] in identifiers
+                )
+            )
+            or (_source_anchor(h) and not h["path"].endswith((".d.ts", ".pyi")))
+        ]
+    else:
+        tokenize = None
+    ranks = {h["id"]: i for i, h in enumerate(ranked, 1)}
+    sites = {}
+    best = []
+    top = 0.0
+    for pos, (caller, target) in enumerate(
+        _links(db, ranked, rerank=rerank, named=named)
+    ):
+        if rerank and pos >= 32:
+            break
+        pair = caller, target
+        if (
+            rerank
+            and ranked[0] not in pair
+            and ranked[0]["kind"] in {"class", "function", "method"}
+            and ranked[0]["end"] - ranked[0]["start"] >= 32
+            and not _is_test(ranked[0])
+        ):
+            continue
+        source, destination = read(caller), read(target)
+        if not source or not destination:
+            continue
+        (digest_a, a), (digest_b, b) = source, destination
+        if not 1 <= target["start"] <= target["end"] <= len(b):
+            continue
+        site = call_site(
+            a,
+            caller,
+            target["name"],
+            cache=sites,
+            together=rerank,
+            declaration=b[target["start"] - 1] if rerank else None,
+        )
+        # A long run of separate calls usually spans unrelated branches.
+        if not site or (rerank and site[1] - site[0] >= 16):
+            continue
+        free = budget + sum(_line_budget(h, source_cost, 0) for h in pair)
+        # Start evenly and transfer unused room from the shorter side.
+        sizes = [
+            sum(len(s.encode()) + 1 for s in lines[h["start"] - 1 : h["end"]])
+            for h, lines in zip(pair, (a, b), strict=True)
+        ]
+        share = min(sizes[0], max(free // 2, free - sizes[1]))
+        call = _branch_excerpt(a, caller, terms, share, site, tokenize=tokenize)
+        result = _branch_excerpt(b, target, terms, free - share, tokenize=tokenize)
+        if call and (_source_anchor(caller) or named):
+            # Keep early guards as well as late results of a named caller.
+            first = (
+                _implementation_start(a, caller, ignore_stubs=True) or caller["start"]
+            )
+            if (call[0][0] > first or call[-1][0] < caller["end"]) and sum(
+                len(s.encode()) + 1 for s in a[first - 1 : caller["end"]]
+            ) <= _line_budget(caller, source_cost, budget):
+                continue
+        if not call or not result:
+            continue
+        pieces = [
+            {**_cited_excerpt(caller, digest_a, call), "symbol_id": caller["id"]},
+            {**_cited_excerpt(target, digest_b, result), "symbol_id": target["id"]},
+        ]
+        if not rerank:
+            return pieces
+        if call[0][0] == caller["start"] and call[-1][0] == caller["end"]:
+            documented = _documented_excerpt(a, caller, terms, [])
+            if documented:
+                extended = [
+                    {
+                        **_cited_excerpt(caller, digest_a, documented),
+                        "symbol_id": caller["id"],
+                    },
+                    pieces[1],
+                ]
+                if accept and accept(extended):
+                    pieces = extended
+        if accept and not accept(pieces):
+            continue
+        score = pair_rank.score(pieces, ranks, terms, tokenize)
+        if score > top:
+            top, best = score, pieces
+    return best
+
+
+def _documented_excerpt(lines, hit, terms, used):
+    """Try a short declaration with its adjacent comments and enclosing header."""
+    start, end = hit["start"], hit["end"]
+    if hit["kind"] not in {"function", "method", "property"} or not (
+        1 <= start <= end <= len(lines) and end - start < 48
+    ):
+        return None
+    first = start
+    while first > 1 and lines[first - 2].lstrip().startswith("//"):
+        first -= 1
+        if start - first > 48:
+            return None
+    if first > 1 and re.match(
+        r"\s*(?:pub\s+)?(?:impl|trait|class|interface|struct)\b.*\{\s*$",
+        lines[first - 2],
+    ):
+        first -= 1
+    if first == start or any(lo <= end and first <= hi for lo, hi in used):
+        return None
+    if start - first > 2 and not _source_anchor(hit):
+        # Spend space on longer comments only when they add query coverage.
+        extra = set(_terms("\n".join(lines[first - 1 : start - 1])))
+        body = set(_terms("\n".join(lines[start - 1 : end])))
+        if len((extra - body) & terms.keys()) < 2:
+            return None
+    return list(enumerate(lines[first - 1 : end], start=first))
+
+
+def context(
+    db: sqlite3.Connection,
+    query: str,
+    budget: int = 3000,
+    mode: str = "explain",
+    *,
+    repos: Collection[str] | None = None,
+    embeddings: EmbeddingProvider | None = None,
+    _source_cost: Callable[[dict], int] | None = None,
+    _already_seen: Callable[[dict], bool] | None = None,
+) -> dict:
+    """Return exact indexed excerpts and current verified notes within a token estimate."""
+    if not query.strip():
+        raise ValueError("Query must not be empty")
+    if not 1 <= budget <= 100000:
+        raise ValueError("Context budget must be in the range 1 through 100000")
+    if mode not in _MODES:
+        raise ValueError("Unknown context mode. Choose " + ", ".join(sorted(_MODES)))
+    terms, translated = _prepared_query(query)
+    notes = _notes(db, terms, repos)
+    result = {
+        "query": query[:2000],
+        "mode": mode,
+        "budget": budget,
+        "estimated_tokens": 0,
+        "evidence": [],
+        "notes": [],
+        "limitations": [],
+    }
+    # Keep a structured bounded response even for tiny budgets.
+    if not _fits(result, budget):
+        compact = {"estimated_tokens": 0}
+        if not _fits(compact, budget):
+            raise ValueError("Context budget is too small to encode a response")
+        compact["estimated_tokens"] = _tokens({**compact, "estimated_tokens": budget})
+        return compact
+
+    if translated and _fits({**result, "query_translation": translated}, budget):
+        result["query_translation"] = translated
+    mentioned = _mentioned_identifiers(query) if mode == "research" else {}
+    source_names = (
+        {match[1] for match in _CODE_NAME.finditer(query[:8192])}
+        if mode == "research" and _source_cost is not None
+        else set()
+    )
+    focus = None
+    if mode == "research":
+        literals = dict.fromkeys(
+            [
+                *(name for _, name in mentioned),
+                *re.findall(r"(?<!\w)\d+(?!\w)", query[:8192]),
+            ]
+        )
+        if literals:
+            focus = re.compile(
+                r"(?<!\w)(?:" + "|".join(map(re.escape, literals)) + r")(?!\w)"
+            )
+    ranked = _rank(
+        db,
+        query,
+        terms,
+        32,
+        repos,
+        embeddings or _query_embeddings(db),
+        notes,
+        translated,
+        mentioned=mentioned,
+        research_names=source_names
+        if mode == "research" and _source_cost is not None
+        else None,
+    )
+    guided = mode == "research" and any(_source_anchor(hit) for hit in ranked)
+    if mode == "research":
+        ranked = _research_order(ranked)
+        if _source_cost is not None:
+            if os.getenv("GREPHOPPER_BEHAVIOR") == "1" and re.search(
+                "[а-яё]", query, re.I
+            ):
+                ranked = _behavior_order(ranked)
+            _include_delegate_check(db, ranked)
+    if not guided:
+        focus = None
+    if mode in {"impact", "implementation", "review", "refactor"}:
+        base_order = {hit["id"]: rank for rank, hit in enumerate(ranked)}
+        ranked.sort(
+            key=lambda hit: (
+                "exact identifier" not in hit["reasons"],
+                base_order[hit["id"]] - (2 if _is_test(hit) else 0),
+            )
+        )
+    # Reserve room for a caveat about the excerpts that actually fit.
+    reserve = [" " * 120]
+    if _fits({**result, "limitations": reserve}, budget):
+        result["limitations"] = reserve
+    reserved = (
+        _reserve_named_sources(db, ranked, budget, _source_cost)
+        if mode == "research"
+        and budget >= 900
+        and len(mentioned) > 1
+        and ranked
+        and _source_anchor(ranked[0])
+        else {}
+    )
+    # Optional comments must wait while a later named source has no reservation.
+    unreserved = (
+        {hit["id"] for hit in ranked if _source_anchor(hit)} - reserved.keys()
+        if mode == "research" and _source_cost is not None
+        else set()
+    )
+    pending_named = (
+        {
+            hit["id"]
+            for hit in ranked
+            if hit["name"] in source_names
+            or "mentioned identifier" in hit["reasons"]
+            or "exact identifier" in hit["reasons"]
+        }
+        - reserved.keys()
+        if mode == "research" and _source_cost is not None
+        else set()
+    )
+    visible = []
+    cache = {}
+    ranges = defaultdict(list)
+    remaining_source = budget
+
+    def read(hit):
+        key = hit["repo"], hit["path"]
+        if key not in cache:
+            row = db.execute(
+                "SELECT digest, body FROM files WHERE repo=? AND path=?", key
+            ).fetchone()
+            cache[key] = (row["digest"], physical_lines(row["body"])) if row else None
+        return cache[key]
+
+    rank_pairs = os.getenv("GREPHOPPER_PAIR_RANK") == "1"
+    joint = (
+        mode == "research"
+        and _source_cost is not None
+        and (rank_pairs or os.getenv("GREPHOPPER_JOINT_PACK") == "1")
+    )
+    paired = set()
+    if (
+        joint
+        and not reserved
+        and not notes
+        and sum(
+            _source_anchor(h) and not h["path"].endswith((".d.ts", ".pyi"))
+            for h in ranked
+        )
+        <= 1
+    ):
+
+        def acceptable(pieces):
+            return (
+                sum(map(_source_cost, pieces)) <= budget
+                and _fits({**result, "evidence": pieces}, budget)
+                and not (_already_seen and any(map(_already_seen, pieces)))
+            )
+
+        options = dict(question=query, accept=acceptable) if rank_pairs else {}
+        pair = _joint_sources(db, ranked, terms, _source_cost, budget, read, **options)
+        # Commit both pieces or neither, including on a follow-up round.
+        if pair and (rank_pairs or acceptable(pair)):
+            paired = {e["symbol_id"] for e in pair}
+            result["evidence"].extend(pair)
+            remaining_source -= sum(map(_source_cost, pair))
+            by_id = {h["id"]: h for h in ranked}
+            for entry in pair:
+                hit = by_id[entry["symbol_id"]]
+                ranges[hit["repo"], hit["path"]].append((entry["start"], entry["end"]))
+                visible.append(
+                    {
+                        **hit,
+                        "matched_terms": set(_terms(entry["text"])).intersection(terms),
+                    }
+                )
+
+    for hit in ranked:
+        unreserved.discard(hit["id"])
+        pending_named.discard(hit["id"])
+        if hit["id"] in paired:
+            continue
+        is_reserved = reserved.pop(hit["id"], None) is not None
+        allowance = budget - sum(tokens for tokens, _ in reserved.values())
+        source_allowance = remaining_source - sum(size for _, size in reserved.values())
+
+        def source_fits(excerpt, source_allowance=source_allowance):
+            return _source_cost(excerpt) <= source_allowance and (
+                _already_seen is None or not _already_seen(excerpt)
+            )
+
+        key = hit["repo"], hit["path"]
+        if not read(hit):
+            continue
+        file_digest, lines = cache[key]
+        start, end = max(1, hit["start"]), min(len(lines), hit["end"])
+        if start > end:
+            continue
+        if guided and start > 1 and not lines[start - 2].strip():
+            start = max(1, start - 2)
+        if any(
+            start >= previous_start and end <= previous_end
+            for previous_start, previous_end in ranges[key]
+        ):
+            continue
+        # Repeated boilerplate in a large class can drown out a method that
+        # matches more distinct query terms. Explicit identifiers still win.
+        diverse = mode == "research" and hit["kind"] == "class" and focus is None
+        windows = list(_windows(lines, start, end, terms, ranges[key], focus, diverse))
+        if not windows:
+            continue
+        capacity = max(
+            1, min(32 if guided and _source_anchor(hit) else 48, budget // 60)
+        )
+        implementation = None
+        if mode == "research" and (
+            _source_anchor(hit) or hit["name"] in source_names and not _is_test(hit)
+        ):
+            implementation = _implementation_start(
+                lines, hit, ignore_stubs=_source_cost is not None
+            )
+        excerpts = (
+            _source_excerpt(lines, windows, size, implementation, diverse)
+            for size in dict.fromkeys((capacity, capacity // 2, capacity // 4, 1))
+            if size > 0
+        )
+        # Once named sources have space, a compact function can fit both
+        # budgets even when the normal window would cut off its last branch.
+        try_whole = (
+            guided
+            and _source_cost is not None
+            and not pending_named
+            and implementation is None
+            and hit["kind"] in {"function", "method"}
+            and capacity < end - hit["start"] + 1 <= 2 * capacity
+        )
+        if (is_reserved or try_whole) and any(
+            lo <= hit["start"] <= end <= hi for lo, hi, _, _ in windows
+        ):
+            first = hit["start"]
+            complete = list(enumerate(lines[first - 1 : end], start=first))
+            excerpts = chain((complete,), excerpts)
+        if mode == "research" and _source_cost is not None and not unreserved:
+            documented = _documented_excerpt(lines, hit, terms, ranges[key])
+            if documented:
+                excerpts = chain((documented,), excerpts)
+            if (
+                implementation is not None
+                and not pending_named
+                and capacity < end - implementation + 1 <= 48
+                and any(lo <= implementation <= end <= hi for lo, hi, _, _ in windows)
+            ):
+                body = list(enumerate(lines[implementation - 1 : end], implementation))
+                excerpts = chain((body,), excerpts)
+        if (
+            joint
+            and not pending_named
+            and (not visible or _source_anchor(hit))
+            and hit["kind"] in {"function", "method", "class"}
+            and not _is_test(hit)
+            and (hit["kind"] != "class" or not guided)
+            and end - hit["start"] >= capacity
+            and not any(lo <= end and hi >= hit["start"] for lo, hi in ranges[key])
+        ):
+            room = _line_budget(hit, _source_cost, source_allowance)
+            preferred = _branch_excerpt(lines, hit, terms, room)
+            # Keep the focused window if a large unnamed body would be
+            # reduced to a shorter block chosen only for its branch shape.
+            if preferred and (
+                not rank_pairs
+                or guided
+                or len(preferred) >= capacity
+                or end - hit["start"] < 2 * capacity
+            ):
+                excerpts = chain((preferred,), excerpts)
+        for excerpt in excerpts:
+            first, last = excerpt[0][0], excerpt[-1][0]
+            evidence = _cited_excerpt(hit, file_digest, excerpt)
+            if _source_cost is not None:
+                evidence["symbol_id"] = hit["id"]
+            fits = source_fits if _source_cost is not None else None
+            if _fit_excerpt(result, evidence, allowance, terms, fits):
+                ranges[key].append((first, last))
+                included = result["evidence"][-1]
+                if _source_cost is not None:
+                    remaining_source -= _source_cost(included)
+                display_terms = set(_terms(included["text"]))
+                visible.append(
+                    {**hit, "matched_terms": display_terms.intersection(terms)}
+                )
+                break
+
+        if len(result["evidence"]) == 1 and not result["notes"]:
+            for _, note in notes:
+                shortened = {**note, "body": note["body"][:1200]}
+                if len(note["body"]) > 1200:
+                    shortened["truncated"] = True
+                result["notes"].append(shortened)
+                if not _fits(result, allowance):
+                    result["notes"].pop()
+                else:
+                    break
+    result["limitations"] = (
+        retrieval_limitations(query, visible)
+        if visible
+        else ["No source excerpt fit the budget."]
+        if ranked
+        else ["No candidate matched the query."]
+    )
+    if not _fits(result, budget):
+        result["limitations"] = ["Verify that these excerpts cover the query."]
+    if not _fits(result, budget):
+        result["limitations"].clear()
+    result["estimated_tokens"] = _tokens({**result, "estimated_tokens": budget})
+    if _source_cost is not None:
+        # Research synthesis uses the ranked IDs for its static graph walk.
+        result["_ranked"] = ranked
+    return result

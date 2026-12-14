@@ -1,0 +1,3 @@
+[mcp_servers.grephopper]
+command = "/path/to/GrepHopper/bin/grephopper-semantic"
+args = ["--root", "/path/project", "serve"]
