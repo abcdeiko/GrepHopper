@@ -20,7 +20,9 @@ from .lines import normalize_newlines, physical_lines
 
 MAX_BYTES = 1024 * 1024
 _STAMP_VERSION = "v5:"
+_MOBILE = {".swift", ".kt", ".kts"}
 _PARSER_PREFIX = {
+    **dict.fromkeys(_MOBILE, "mobile1:"),
     ".cs": "cs1:",
     ".go": "go1:",
     ".ts": "ts1:",
@@ -225,7 +227,9 @@ def _inventory(db, roots, blobs=None):
                 elif suffix in routes.SCRIPT:
                     previous_version = previous_version.removeprefix(prefix)
                 parser_upgrade = (
-                    suffix in {".go", ".rs"} or suffix in routes.SCRIPT
+                    suffix in {".go", ".rs"}
+                    or suffix in routes.SCRIPT
+                    or suffix in _MOBILE
                 ) and previous_version.startswith(_STAMP_VERSION)
                 reparse |= old_digest is not None and old_parser and not parser_upgrade
     return changes, old, skipped, reparse
@@ -385,6 +389,22 @@ _DECL = re.compile(r"""(?mx)
       (?:[\w<>\[\]*?:.,]+[ \t]+)*(?P<method>\w+)\s*\([^;{}\n]*\)\s*
       (?:throws\s+\w+\s*)?(?::[^;{}\n]+)?\{
     )""")
+# Swift and Kotlin use explicit declaration keywords. Their trailing closures
+# make a call like Widget(value) { ... } look exactly like a C-style method.
+_MOBILE_DECL = re.compile(r"""(?mx)
+    (?:^|(?<=[{;]))[ \t]*
+    (?: @[\w.]+(?:\([^()\n]*\))?[ \t]+
+       |(?:public|private|internal|protected|fileprivate|open|static|final|
+          override|abstract|sealed|suspend|mutating|nonmutating|nonisolated|
+          inline|data|indirect|required|convenience|optional|operator|infix|
+          tailrec|external|actual|expect|annotation|value)\s+
+    )*
+    (?:
+       (?:class\s+func|func|fun(?!\s+interface\b))\s+(?:<[^{}\n]+>\s*)?(?:\w+\.)*(?P<func>\w+)
+      |(?P<type>enum\s+class|fun\s+interface|class(?!\s+(?:var|let|subscript)\b)|
+          struct|protocol|interface|enum|extension|actor|object)\s+(?P<class>\w+)
+      |(?P<method>init|constructor)[?!]?\s*(?=\()
+    )""")
 _MASK = re.compile(
     r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|\x60(?:\\.|[^\x60\\])*\x60""",
     re.S,
@@ -427,12 +447,13 @@ def _cs_members(clean, braces):
 def _portable(body, suffix="", *, declaration_file=False):
     javascript = suffix in routes.SCRIPT
     rust = suffix == ".rs"
+    mobile = suffix in _MOBILE
 
     def mask(span):
         value = span[0]
         blank = re.sub(r"[^\n]", " ", value)
-        if javascript and value[:1] in {'"', "'", "`"}:
-            # Keep literal endpoints for locating concise arrow expressions.
+        if (javascript or mobile) and value[:1] in {'"', "'", "`"}:
+            # Keep literal endpoints for locating expression bodies.
             return "0" + blank[1:-1] + "0"
         return blank
 
@@ -458,12 +479,16 @@ def _portable(body, suffix="", *, declaration_file=False):
     arrow_starts = sorted(declared_arrows)
     declarations = []
     ts_methods = {}
-    for match in _DECL.finditer(clean):
+    for match in (_MOBILE_DECL if mobile else _DECL).finditer(clean):
         if (suffix == ".go" and match["type"] != "type") or (
             rust and not match["type"]
         ):
             continue
-        name = match["class"] or match["func"] or match["arrow"] or match["method"]
+        if mobile and match["method"]:
+            constructor = "init" if suffix == ".swift" else "constructor"
+            if match["method"] != constructor:
+                continue
+        name = match[match.lastgroup]
         start = match.start()
         declaration_start = start
         while clean[declaration_start : declaration_start + 1] in {" ", "\t"}:
@@ -530,6 +555,13 @@ def _portable(body, suffix="", *, declaration_file=False):
         elif end is None:
             opening = clean.find("{", start, stop)
             end = braces.get(opening, max(header_end - 1, stop - 1))
+            if mobile and opening < 0:
+                # Bodyless protocol members and expression-bodied functions
+                # must not extend into the next declaration or enclosing type.
+                member = clean[start:stop].partition("}")[0]
+                end = start + len(member.rstrip()) - 1
+        if mobile:
+            body_starts[start] = header_end
         records.append((name, kind, line(start), line(end), "", set()))
         ranges.append((start, end))
     active, pos = [], 0
@@ -543,6 +575,11 @@ def _portable(body, suffix="", *, declaration_file=False):
             active
             and call.start() >= body_starts.get(ranges[active[-1]][0], 0)
             and records[active[-1]][0] != call[1]
+            and not (
+                mobile
+                and call[1]
+                in {"if", "for", "while", "when", "return", "catch", "private"}
+            )
             and not (
                 suffix == ".go" and call[1] in {"func", "if", "switch", "for", "return"}
             )

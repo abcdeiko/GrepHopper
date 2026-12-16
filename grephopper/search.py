@@ -13,19 +13,32 @@ from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, zip_longest
 from pathlib import PurePosixPath
 from typing import Protocol
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from .http_matches import http_matches
 from .index import PublishedIndex
 from .lines import physical_lines
+from .russian import translations, vocabulary
+from .scope import make_scope, named_roots, source_type, sql_scope
 
 # Aliases broaden a query. Exact user terms still receive the largest weight.
 _CONCEPTS = (
+    (
+        "создать создание создания создают создаёт создаётся создаются добавить добавление добавляется",
+        "create creation add insert",
+    ),
+    ("метка метки меток метку тег теги ярлык", "label tag tags"),
+    ("закрывается закрытие закрыть закрывают", "close closed dismiss"),
+    ("быстрый быстро быстрого", "quick fast"),
+    ("ввод ввода ввести", "input entry submit"),
+    ("сохраняют", "save store persist"),
     (
         "войти авторизация авторизоваться вход логин",
         "auth authentication signin login authenticate session",
@@ -256,6 +269,7 @@ _ALIASES = tuple(
     (frozenset(_terms(russian)), frozenset(_terms(english)))
     for russian, english in _CONCEPTS
 )
+_RUSSIAN = vocabulary(_CONCEPTS, _terms)
 
 
 _BINARY_WIDTH = re.compile(
@@ -309,7 +323,31 @@ def _query_terms(query: str) -> dict[str, float]:
                 expanded.setdefault(term, 0.38)
             for term in sorted(russian):
                 expanded.setdefault(term, 0.25)
+    if not query[:8192].isascii():
+        extra = dict(translations(_IDENTIFIER.findall(query[:8192]), _RUSSIAN))
+        # A lone inflected clue such as "списка" should not bury an
+        # explicitly named type. Keep phrases and direct aliases intact.
+        mixed = len(extra) < 3 and any(t.isascii() for t in direct)
+        for group, weight in extra.items():
+            for term in sorted(group):
+                expanded.setdefault(
+                    term, weight / 4 if mixed and weight < 0.9 else weight
+                )
     return dict(list(expanded.items())[:96])
+
+
+def _content_query(query, hints):
+    # A distinctive repository label already selects the preferred scope.
+    # Keep ordinary words like "server" as part of the description.
+    if len(hints) == 1:
+        parts = query.split(maxsplit=1)
+        if (
+            len(parts) == 2
+            and re.search(r"[-_.]", parts[0])
+            and parts[0].casefold() == PurePosixPath(hints[0]).name.casefold()
+        ):
+            return parts[1]
+    return query
 
 
 def _prepared_query(query):
@@ -583,16 +621,6 @@ def _source_lines(db: sqlite3.Connection, repo: str, path: str) -> list[str]:
     return physical_lines(row[0]) if row is not None else []
 
 
-def _scope(repos: Collection[str] | None, column: str = "d.repo") -> tuple[str, tuple]:
-    if repos is None:
-        return "", ()
-    params = tuple(sorted(set(repos)))
-    if not params:
-        return " AND 0", ()
-    placeholders = ",".join("?" for _ in params)
-    return f" AND {column} IN ({placeholders})", params
-
-
 def _namespace_matches(source_lines, owner, row):
     path = PurePosixPath(row["path"])
     parts = tuple(owner.split("."))
@@ -670,12 +698,20 @@ def _identifier_matches(db, owner, name, scope, args):
 def _lexical(db, terms, repos, pool):
     if not terms:
         return {}, {}
-    scope, values = _scope(repos)
+    scope, values = sql_scope(db, repos)
     placeholders = ",".join("?" for _ in terms)
     total = db.execute(
         f"SELECT count(*) FROM retrieval_docs d WHERE 1 {scope}", values
     ).fetchone()[0]
-    join = "JOIN retrieval_docs d ON p.id=d.id" if repos is not None else ""
+    if not total:
+        return {}, {}
+    join = ""
+    if repos is not None:
+        # Without SQLite statistics, a repo filter can make both queries probe
+        # every document for every term. Drive them from the term postings,
+        # but let SQLite start with the documents if the whole scope fits.
+        order = "CROSS JOIN" if total > pool else "JOIN"
+        join = f"{order} retrieval_docs d ON p.id=d.id"
     matches = db.execute(
         f"""SELECT p.term, count(*) FROM retrieval_terms p {join}
             WHERE p.term IN ({placeholders}) {scope} GROUP BY p.term""",
@@ -938,7 +974,7 @@ def _vector_scores(db, provider, query, lexical, repos, pool, translated=""):
             ]
         )
     fmt = struct.Struct(f"<{len(query_vector)}f")
-    scope, args = _scope(repos)
+    scope, args = sql_scope(db, repos)
     if not isinstance(db, PublishedIndex):
         _fill_query_cache(db, provider, lexical, scope, args, len(query_vector))
     candidates = []
@@ -999,7 +1035,7 @@ def _notes(db, terms, repos):
         if (
             row["current"] is None
             or row["current"] != row["digest"]
-            or (repos is not None and row["repo"] not in repos)
+            or (repos is not None and not repos.allows(row["repo"], row["path"]))
         ):
             stale.add(row["id"])
             continue
@@ -1034,9 +1070,9 @@ def _expand_graph(db, scored, repos):
         :12
     ]
     expansions = {}
+    scope, args = sql_scope(db, repos)
     for symbol_id in seeds:
         seed_score = scored[symbol_id][0]
-        scope, args = _scope(repos)
         for here, there in (("src", "dst"), ("dst", "src")):
             neighbors = db.execute(
                 f"""SELECT e.{there} AS id, e.kind, e.confidence
@@ -1073,6 +1109,270 @@ def _ambiguous_member(db, names, scope, args):
     return bool(rows) and all(row["hits"] > 1 or row["members"] for row in rows)
 
 
+def _request(db, query, repo, repos, language, path_glob, exclude_glob, source, intent):
+    if intent not in {"auto", "definition", "usages", "behavior", "tests", "compare"}:
+        raise ValueError("Unknown search intent")
+    if intent == "auto" and _mentioned_identifiers(query):
+        if re.search(
+            r"\b(?:who calls|callers|usages|кто (?:вызыва|созда)|где вызыва)",
+            query,
+            re.I,
+        ):
+            intent = "usages"
+    if (
+        intent == "usages"
+        and not source
+        and re.search(r"\b(?:tests?|тест\w*)\b", query, re.I)
+    ):
+        source = "tests"
+    if intent == "tests":
+        if source and source != "tests":
+            raise ValueError("Use source=tests with intent=tests or remove source")
+        source = "tests"
+    hints = named_roots(db, query) if not repo and repos is None else []
+    if intent == "auto" and (
+        len(hints) > 1
+        or re.search(r"\b(?:compare|versus|vs|сравн\w*)\s+\S", query, re.I)
+    ):
+        intent = "compare"
+    if intent == "compare" and not repo and repos is None and not hints:
+        repos = [
+            r[0] for r in db.execute("SELECT DISTINCT repo FROM files ORDER BY repo")
+        ]
+    if intent == "compare" and len(hints or repos or ()) > 50:
+        raise ValueError("Select up to 50 repositories with repos to compare")
+    scope = make_scope(
+        repo,
+        hints if intent == "compare" and hints else repos,
+        language,
+        path_glob,
+        exclude_glob,
+        source,
+    )
+    return scope, hints, intent
+
+
+def _references(db, targets, scope, args, pool):
+    """Keep usage sites on their enclosing symbols, even for unresolved calls."""
+    if (
+        not targets
+        or not db.execute("SELECT 1 FROM sqlite_master WHERE name='fc_refs'").fetchone()
+    ):
+        return {}
+    refs = {}
+    for owner, name in targets:
+        # A bare name in fc_refs cannot establish which owner's member was used.
+        if owner:
+            rows = db.execute(
+                f"""SELECT d.id,e.kind FROM edges e JOIN retrieval_docs d ON d.id=e.src
+                    JOIN retrieval_docs t ON t.id=e.dst JOIN retrieval_scopes o ON o.id=t.id
+                    WHERE t.name=? AND o.owner=? AND lower(e.kind) IN ('calls','references')
+                    AND t.repo=d.repo {scope} ORDER BY d.repo,d.path,d.start,d.id LIMIT ?""",
+                (name, owner, *args, pool),
+            )
+        else:
+            rows = db.execute(
+                f"""SELECT d.id,r.kind FROM fc_refs r JOIN retrieval_docs d ON d.id=r.src
+                    WHERE r.name=? {scope} ORDER BY d.repo,d.path,d.start,d.id LIMIT ?""",
+                (name, *args, pool),
+            )
+        for row in rows:
+            if row["kind"].lower() == "calls":
+                refs[row["id"]] = "call"
+            else:
+                refs.setdefault(row["id"], "reference")
+    return refs
+
+
+def _creation_topic(query, terms):
+    """Only expand weaker workflow verbs with an independently named object."""
+    if _CODE_NAME.fullmatch(query.strip()) or not (
+        "creat" in terms
+        or ("save" in terms and re.search(r"\b(?:new|нов\w*)\b", query, re.I))
+    ):
+        return set()
+    words = [word for word in _IDENTIFIER.findall(query) if not _CAMEL.search(word)]
+    # Prefer the nearest noun after the action, not an identifier carried
+    # over from a different implementation.
+    for i, word in enumerate(words):
+        if not {"creat", "save"} & _query_terms(word).keys():
+            continue
+        for candidate in words[i + 1 : i + 5]:
+            nouns = set(_terms(candidate))
+            for ru, en in _ALIASES:
+                if nouns & (ru | en) and not en.intersection(
+                    {"creat", "save", "send", "input", "quick"}
+                ):
+                    return ru | en
+    return set()
+
+
+def _call_terms(db, records):
+    calls = defaultdict(list)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='fc_refs'").fetchone():
+        marks = ",".join("?" for _ in records)
+        for uid, name in db.execute(
+            f"SELECT src,name FROM fc_refs WHERE kind='calls' AND src IN ({marks})",
+            tuple(records),
+        ):
+            calls[uid].append(set(_terms(name)))
+    return calls
+
+
+def _description_groups(query, terms):
+    """Keep independent clues, counting a literal and its aliases just once."""
+    if query[:8192].isascii():
+        return []
+    words = _IDENTIFIER.findall(query[:8192])
+    groups = {g for g, _ in translations(words, _RUSSIAN) if g & terms.keys()}
+    if len(groups) < 3:
+        return []
+    for word in words:
+        # Literal option values still score lexically. Counting them as
+        # independent actions favors unrelated code with many default values.
+        if word.isascii() and word.lower() not in {
+            "true",
+            "false",
+            "none",
+            "null",
+            "nil",
+        }:
+            literal = frozenset(t for t in _terms(word) if terms.get(t) == 1)
+            if literal:
+                groups.add(literal)
+    return sorted(
+        (g for g in groups if not any(g < other for other in groups)),
+        key=sorted,
+    )
+
+
+def _description_candidates(db, scored, matched, terms, groups, pool, query):
+    """Reward coverage of distinct concepts before truncation and graph expansion."""
+    marks = ",".join("?" for _ in scored)
+    calls = _call_terms(db, scored)
+    explicit = [g for g in groups if any(terms.get(t) == 1 for t in g)]
+    named = {name for owner, name in _mentioned_identifiers(query) if not owner}
+    coverage = {}
+    for row in db.execute(
+        f"SELECT id,name,kind,path,start,end FROM retrieval_docs WHERE id IN ({marks})",
+        tuple(scored),
+    ):
+        uid = row["id"]
+        found = set(matched[uid])
+        identifiers = set(_terms(row["name"])).union(*calls[uid])
+        covered = [g for g in groups if g & found]
+        # A match in a declaration or called name is stronger than a path
+        # match. Scale the evidence by breadth, not by repeated synonyms.
+        score = len(covered) * sum(
+            max(terms[t] for t in group & found) * (1 + bool(group & identifiers))
+            for group in covered
+        )
+        if explicit:
+            score *= 1 + sum(g in covered for g in explicit) / len(explicit)
+        if row["name"] in named:
+            score *= 2
+        if row["kind"] not in {"function", "method"} or row["start"] == row["end"]:
+            score *= 0.7
+        if _is_test(row):
+            score *= 0.5
+        coverage[uid] = score
+    peak = max(coverage.values(), default=0)
+    if peak:
+        for uid, value in coverage.items():
+            score, reasons = scored[uid]
+            if value:
+                reasons.append("Russian description: concept coverage")
+            scored[uid] = (0.25 * score + 0.75 * value / peak, reasons)
+    order = sorted(scored, key=lambda uid: -scored[uid][0])[:pool]
+    return {u: scored[u] for u in order}, {u: matched[u] for u in order}
+
+
+def _workflow_signals(db, records, topic):
+    """Prefer a concrete action on the requested object over shared type suffixes."""
+    actions = {"creat", "add", "insert", "save", "post", "send", "submit", "commit"}
+    calls = _call_terms(db, records)
+    scores = {}
+    for uid, row in records.items():
+        if source_type(row["path"]) != "code" or row["kind"] not in {
+            "function",
+            "method",
+        }:
+            continue
+        if (
+            row["path"].endswith((".swift", ".kt", ".kts"))
+            and row["start"] == row["end"]
+            and not any(delimiter in row["summary"] for delimiter in ("{", "="))
+        ):
+            continue
+        name = set(_terms(row["name"]))
+        identifiers = [name, *calls[uid]]
+        if not any(t & topic and t & actions for t in identifiers):
+            continue
+        # A protocol signature has no outgoing calls. Prefer the implementation
+        # and callers of the same operation, including independent entry points.
+        score = 1 + bool(calls[uid]) + bool(name & actions)
+        score += any(t & topic and t & {"creat", "save", "post"} for t in identifiers)
+        scores[uid] = score
+    return scores
+
+
+def _retrieve(
+    db, query, terms, limit, repos, provider, notes, translated, *, hints, **options
+):
+    """Keep separate candidate pools for each side of a comparison."""
+    intent, trace = options["intent"], options["trace"]
+    if intent == "compare" and repos and repos.roots and len(repos.roots) > 1:
+        groups = []
+        if trace is not None:
+            trace["repositories"] = {}
+        for root in repos.roots:
+            part = replace(repos, roots=(root,))
+            part_trace = {} if trace is not None else None
+            local = _rank(
+                db,
+                query,
+                terms,
+                limit,
+                part,
+                provider,
+                _notes(db, terms, part),
+                translated,
+                **{**options, "intent": "behavior", "trace": part_trace},
+            )
+            groups.append(local)
+            if trace is not None:
+                trace["repositories"][root] = part_trace
+        return [hit for group in zip_longest(*groups) for hit in group if hit][:limit]
+    if len(hints) == 1 and intent != "compare":
+        preferred = (
+            replace(repos, roots=tuple(hints)) if repos else make_scope(repos=hints)
+        )
+        hits = _rank(
+            db,
+            query,
+            terms,
+            limit,
+            preferred,
+            provider,
+            _notes(db, terms, preferred),
+            translated,
+            **options,
+        )
+        if hits:
+            return hits
+        # A textual hint may be wrong. Explicit filters still apply, and a
+        # different repository must not be presented as the named one.
+        if trace is not None:
+            trace["fallback"] = True
+        hits = _rank(
+            db, query, terms, limit, repos, provider, notes, translated, **options
+        )
+        for hit in hits:
+            hit["reasons"].append("outside preferred repository")
+        return hits
+    return _rank(db, query, terms, limit, repos, provider, notes, translated, **options)
+
+
 def _rank(
     db,
     query,
@@ -1085,11 +1385,30 @@ def _rank(
     *,
     mentioned=(),
     research_names=None,
+    intent="auto",
+    trace=None,
 ):
     prepare_postings(db)
+    if intent in {"auto", "behavior", "compare"}:
+        routes = http_matches(db, query, repos, limit)
+        if routes is not None:
+            if trace is not None:
+                trace.update(strategy="http", candidates=len(routes))
+            return routes
+    topic = _creation_topic(query, terms) if intent in {"auto", "behavior"} else set()
+    if topic:
+        terms = {**dict.fromkeys(("save", "post", "submit", "commit"), 0.35), **terms}
     pool = max(40, min(300, limit * 8))
-    scored, matched = _lexical(db, terms, repos, pool)
-    scope, args = _scope(repos)
+    groups = _description_groups(query, terms) if intent in {"auto", "behavior"} else []
+    scored, matched = _lexical(db, terms, repos, 300 if groups else pool)
+    if groups and scored:
+        scored, matched = _description_candidates(
+            db, scored, matched, terms, groups, pool, query
+        )
+    lexical_ranks = (
+        {uid: i for i, uid in enumerate(scored, 1)} if trace is not None else {}
+    )
+    scope, args = sql_scope(db, repos)
     identifier = query.strip().removesuffix("()").replace("::", ".")
     owner, _, name = identifier.rpartition(".")
     identifiers = {(owner, name): "exact identifier"}
@@ -1100,6 +1419,14 @@ def _rank(
         for (owner, name), reason in identifiers.items()
         for symbol_id, qualified in _identifier_matches(db, owner, name, scope, args)
     ]
+    targets = [(owner, name)] if _CODE_NAME.fullmatch(identifier) else []
+    if intent in {"definition", "usages", "tests"} and not targets:
+        targets = list(_mentioned_identifiers(query))
+    usages = (
+        _references(db, targets, scope, args, pool)
+        if intent in {"usages", "tests", "auto"}
+        else {}
+    )
     if provider is not None:
         vectors = _vector_scores(db, provider, query, scored, repos, pool, translated)
         # Without a named target, a lexical outlier (e.g. an option setter)
@@ -1165,7 +1492,34 @@ def _rank(
                 score + (3.0 if reason == "exact identifier" else 1.25),
                 [*reasons, reason],
             )
-    _expand_graph(db, scored, repos)
+    if intent == "definition":
+        scored = {uid: scored[uid] for uid, _, _ in anchors}
+    elif intent == "usages" or (intent == "tests" and usages):
+        scored = {
+            uid: (scored.get(uid, (0.0,))[0] + (2 if role == "call" else 1), [role])
+            for uid, role in usages.items()
+        }
+    elif (
+        repos is not None
+        and intent == "auto"
+        and targets
+        and not anchors
+        and not owner
+        and _CAMEL.search(name)
+    ):
+        # A scoped lookup for a specific code name must not be satisfied by
+        # unrelated fragments that only contain its individual components.
+        scored = {
+            uid: value
+            for uid, value in scored.items()
+            if uid in usages or _stem(name) in matched.get(uid, ())
+        }
+    else:
+        _expand_graph(db, scored, repos)
+    if trace is not None:
+        trace.update(
+            lexical=len(lexical_ranks), identifiers=len(anchors), candidates=len(scored)
+        )
     ids = sorted(
         scored,
         key=lambda symbol_id: (
@@ -1186,14 +1540,44 @@ def _rank(
     for symbol_id, qualified in qualified_names.items():
         if symbol_id in records:
             records[symbol_id]["qualified_name"] = qualified
+    declarations = {uid for uid, _, _ in anchors}
+    for uid, row in list(records.items()):
+        if uid in declarations and row["kind"] not in {"file", "section", "chunk"}:
+            row["role"] = "declaration"
+        elif intent == "definition":
+            del records[uid]
+        elif uid in usages:
+            row["role"] = usages[uid]
     for row in db.execute(
         f"SELECT id,owner FROM retrieval_scopes WHERE id IN ({placeholders})", ids
     ):
         hit = records.get(row["id"])
         if hit:
             hit["qualified_name"] = row["owner"] + "." + hit["name"]
+    if topic and records:
+        signals = _workflow_signals(db, records, topic)
+        for uid, boost in signals.items():
+            score, reasons = scored[uid]
+            records[uid]["role"] = "implementation"
+            scored[uid] = (
+                score + boost,
+                [*reasons, "action and object in symbol or call"],
+            )
+        if signals:
+            # A match solely on the action (or e.g. "Editor") is insufficient.
+            records = {
+                uid: row
+                for uid, row in records.items()
+                if uid in signals
+                or uid in declarations
+                or topic.intersection(matched.get(uid, ()))
+            }
     rerank_dir = os.environ.get("GREPHOPPER_RERANK_DIR")
-    if rerank_dir and not any("exact identifier" in scored[s][1] for s in records):
+    if (
+        records
+        and rerank_dir
+        and not any("exact identifier" in scored[s][1] for s in records)
+    ):
         from .vectors import local_reranker
 
         finalists = [s for s in ids if s in records][:24]
@@ -1216,6 +1600,7 @@ def _rank(
             repeats = chosen_paths[(row["repo"], row["path"])]
             return (
                 "exact identifier" not in scored[symbol_id][1],
+                symbol_id in declarations and row.get("role") != "declaration",
                 -scored[symbol_id][0] / (1.0 + 0.05 * repeats),
                 row["path"],
                 row["start"],
@@ -1225,6 +1610,9 @@ def _rank(
         selected = min(records, key=diversity_key)
         row = records.pop(selected)
         score, reasons = scored[selected]
+        if trace is not None:
+            row["lexical_rank"] = lexical_ranks.get(selected)
+            row["previous_in_file"] = chosen_paths[(row["repo"], row["path"])]
         output.append(
             {
                 **row,
@@ -1244,31 +1632,58 @@ def search(
     limit: int = 10,
     *,
     repos: Collection[str] | None = None,
+    repo: str = "",
+    language: str = "",
+    path_glob: str = "",
+    exclude_glob: str = "",
+    source: str = "",
+    intent: str = "auto",
+    diagnostics: bool = False,
     embeddings: EmbeddingProvider | None = None,
-) -> list[dict]:
+) -> list[dict] | dict:
     """Return ranked symbols from the workspace snapshot and supporting graph edges."""
     if not query.strip():
         raise ValueError("Query must not be empty")
     if not 1 <= limit <= 100:
         raise ValueError("Search limit must be in the range 1 through 100")
-    terms, translated = _prepared_query(query)
-    return _rank(
+    repos, hints, intent = _request(
+        db, query, repo, repos, language, path_glob, exclude_glob, source, intent
+    )
+    content = _content_query(query, hints)
+    terms, translated = _prepared_query(content)
+    trace = dict(intent=intent, preferred_repos=hints) if diagnostics else None
+    hits = _retrieve(
         db,
-        query,
+        content,
         terms,
         limit,
         repos,
         embeddings or _query_embeddings(db),
         _notes(db, terms, repos),
         translated,
+        hints=hints,
+        mentioned=_mentioned_identifiers(query) if intent == "definition" else (),
+        intent=intent,
+        trace=trace,
     )
+    if trace is not None:
+        for i, hit in enumerate(hits, 1):
+            hit["rank"] = i
+        return dict(
+            hits=hits, diagnostics=trace, limitations=retrieval_limitations(query, hits)
+        )
+    return hits
+
+
+def _exact_match(hit):
+    return "exact identifier" in hit.get("reasons", ()) or hit.get("role") == "http"
 
 
 def retrieval_limitations(query: str, hits: list[dict]) -> list[str]:
     """Describe lexical coverage of candidates without treating rank as confidence."""
     if not hits:
         return ["No candidate matched the query."]
-    if any("exact identifier" in hit.get("reasons", ()) for hit in hits):
+    if any(map(_exact_match, hits)):
         return []
     identifier = query.strip()
     if re.fullmatch(r"\w+(?:(?:\.|::)\w+)+(?:\(\))?", identifier):
@@ -1327,7 +1742,34 @@ def _uncovered(start, end, used):
         yield start, end
 
 
-def _windows(lines, start, end, terms, used, focus=None, diverse=False):
+def _branch_calls(lines, start, end, terms, path):
+    """Locate decisions and matching method calls in brace-delimited code."""
+    from .packing import _masked
+
+    # The C-like mask does not understand Python comments or docstrings.
+    if end - start > 1024 or not path.endswith((".swift", ".kt", ".kts", ".go", ".rs")):
+        return {}, ()
+    body = "\n".join(lines[start - 1 : end])
+    if len(body) > 128_000:
+        return {}, ()
+    code = _masked(body, path)
+    decisions = []
+    calls = defaultdict(set)
+    for number, line in enumerate(code.split("\n"), start):
+        if re.search(r"\b(?:if|switch|when|match)\b", line):
+            decisions.append(number)
+        if not decisions:
+            continue
+        for name in re.findall(r"\.\s*(\w+)\s*\(", line):
+            # One compound identifier cannot count as two separate actions.
+            for term in _terms(name):
+                if term in terms:
+                    calls[number].add(term)
+                    break
+    return calls, decisions
+
+
+def _windows(lines, start, end, terms, used, focus=None, diverse=False, calls=None):
     # A class and one of its methods may overlap. Spend the remaining budget
     # on contiguous, previously unseen lines and keep the original coordinates.
     for lo, hi in _uncovered(start, end, used):
@@ -1341,6 +1783,9 @@ def _windows(lines, start, end, terms, used, focus=None, diverse=False):
                     occurrences[literal].append(offset)
             elif diverse:
                 for term in words & terms.keys():
+                    occurrences[term].append(offset)
+            elif calls:
+                for term in calls.get(lo + offset, ()):
                     occurrences[term].append(offset)
             prefix.append(prefix[-1] + score)
         yield lo, hi, prefix, occurrences.values()
@@ -1376,20 +1821,29 @@ def _implementation_start(lines, hit, *, ignore_stubs=False):
     return None
 
 
-def _source_excerpt(lines, windows, size, implementation=None, prefer_boundary=False):
+def _source_excerpt(
+    lines, windows, size, implementation=None, prefer_boundary=False, decisions=()
+):
     def candidates():
         for lo, hi, prefix, occurrences in windows:
             length = min(size, hi - lo + 1)
             for offset in range(hi - lo + 2 - length):
                 stop = offset + length
+                first = offset
+                if decisions:
+                    # The condition and both calls must be visible together.
+                    pos = bisect_left(decisions, lo + offset)
+                    first = decisions[pos] - lo if pos < len(decisions) else stop
                 coverage = sum(
-                    bisect_left(positions, offset) < bisect_left(positions, stop)
+                    bisect_left(positions, first) < bisect_left(positions, stop)
                     for positions in occurrences
                 )
+                if decisions and coverage < 2:
+                    coverage = 0
                 # Award one relevance point for finishing a block after a match.
                 last = lo + stop - 1
                 boundary = (
-                    prefer_boundary
+                    (prefer_boundary or bool(decisions))
                     and coverage > 0
                     and (last == hi or not lines[last].strip())
                 )
@@ -1402,6 +1856,7 @@ def _source_excerpt(lines, windows, size, implementation=None, prefer_boundary=F
                 yield (
                     body,
                     coverage,
+                    bool(decisions) and boundary,
                     prefix[stop] - prefix[offset] + int(boundary),
                     length,
                     -(lo + offset),
@@ -1444,6 +1899,8 @@ def _fit_excerpt(result, evidence, budget, terms, source_fits=None):
             "column_start": start + 1,
             "column_end": end,
         }
+        if "truncated" in evidence:
+            shortened["truncated"] = True
         result["evidence"].append(shortened)
         if fits():
             return True
@@ -1531,7 +1988,7 @@ def _behavior_order(ranked):
     return sorted(ranked, key=relevance, reverse=True)
 
 
-def _include_delegate_check(db, ranked):
+def _include_delegate_check(db, ranked, repos=None):
     """Keep the one direct implementation of a short named wrapper in view."""
     if not ranked or not _source_anchor(ranked[0]):
         return
@@ -1541,6 +1998,7 @@ def _include_delegate_check(db, ranked):
     ):
         return
     parent = root
+    boundary, extra = sql_scope(db, repos)
     for depth in (1, 2):
         # A second hop is useful for a compact leaf check, not an arbitrary
         # branch of the call graph. Do not guess between multiple candidates.
@@ -1560,8 +2018,8 @@ def _include_delegate_check(db, ranked):
                 WHERE d.id IN (SELECT dst FROM edges WHERE src=?
                                AND lower(kind)='calls' AND confidence>=0.6)
                 AND d.repo=? AND d.kind IN ('function','method')
-                {local_leaf} LIMIT 2""",
-            args,
+                {local_leaf} {boundary} LIMIT 2""",
+            (*args, *extra),
         ).fetchall()
         if len(targets) != 1:
             break
@@ -1871,6 +2329,13 @@ def context(
     mode: str = "explain",
     *,
     repos: Collection[str] | None = None,
+    repo: str = "",
+    language: str = "",
+    path_glob: str = "",
+    exclude_glob: str = "",
+    source: str = "",
+    intent: str = "auto",
+    diagnostics: bool = False,
     embeddings: EmbeddingProvider | None = None,
     _source_cost: Callable[[dict], int] | None = None,
     _already_seen: Callable[[dict], bool] | None = None,
@@ -1882,7 +2347,11 @@ def context(
         raise ValueError("Context budget must be in the range 1 through 100000")
     if mode not in _MODES:
         raise ValueError("Unknown context mode. Choose " + ", ".join(sorted(_MODES)))
-    terms, translated = _prepared_query(query)
+    repos, hints, intent = _request(
+        db, query, repo, repos, language, path_glob, exclude_glob, source, intent
+    )
+    content = _content_query(query, hints)
+    terms, translated = _prepared_query(content)
     notes = _notes(db, terms, repos)
     result = {
         "query": query[:2000],
@@ -1903,7 +2372,11 @@ def context(
 
     if translated and _fits({**result, "query_translation": translated}, budget):
         result["query_translation"] = translated
-    mentioned = _mentioned_identifiers(query) if mode == "research" else {}
+    mentioned = (
+        _mentioned_identifiers(query)
+        if mode == "research" or intent == "definition"
+        else {}
+    )
     source_names = (
         {match[1] for match in _CODE_NAME.finditer(query[:8192])}
         if mode == "research" and _source_cost is not None
@@ -1921,20 +2394,47 @@ def context(
             focus = re.compile(
                 r"(?<!\w)(?:" + "|".join(map(re.escape, literals)) + r")(?!\w)"
             )
-    ranked = _rank(
+    trace = dict(intent=intent, preferred_repos=hints) if diagnostics else None
+    ranked = _retrieve(
         db,
-        query,
+        content,
         terms,
         32,
         repos,
         embeddings or _query_embeddings(db),
         notes,
         translated,
+        hints=hints,
         mentioned=mentioned,
+        intent=intent,
+        trace=trace,
         research_names=source_names
         if mode == "research" and _source_cost is not None
         else None,
     )
+    if hints and intent != "compare":
+        notes = [
+            pair
+            for pair in notes
+            if all(ref["repo"] in hints for ref in pair[1]["sources"])
+        ]
+    if trace is not None and _fits({**result, "diagnostics": trace}, budget):
+        result["diagnostics"] = trace
+    if "diagnostics" in result:
+        for rank, hit in enumerate(ranked, 1):
+            hit["rank"] = rank
+    if mode == "explain" and intent in {"auto", "behavior", "compare"}:
+        # Stop once the actual operation has been shown. A long enclosing
+        # class, a protocol stub or a test factory adds little to this answer.
+        focused = {h["repo"] for h in ranked if h.get("role") == "implementation"}
+        if focused and not re.search(
+            r"\b(?:tests?|docs?|тест\w*|документаци\w*)\b", query, re.I
+        ):
+            ranked = [
+                h
+                for h in ranked
+                if h["repo"] not in focused or h.get("role") == "implementation"
+            ]
     guided = mode == "research" and any(_source_anchor(hit) for hit in ranked)
     if mode == "research":
         ranked = _research_order(ranked)
@@ -1943,7 +2443,7 @@ def context(
                 "[а-яё]", query, re.I
             ):
                 ranked = _behavior_order(ranked)
-            _include_delegate_check(db, ranked)
+            _include_delegate_check(db, ranked, repos)
     if not guided:
         focus = None
     if mode in {"impact", "implementation", "review", "refactor"}:
@@ -1954,9 +2454,11 @@ def context(
                 base_order[hit["id"]] - (2 if _is_test(hit) else 0),
             )
         )
-    # Reserve room for a caveat about the excerpts that actually fit.
+    # An exact first match needs no lexical caveat. Reserving space for one
+    # can displace the very declaration or HTTP pair that makes it unnecessary.
     reserve = [" " * 120]
-    if _fits({**result, "limitations": reserve}, budget):
+    needs_caveat = intent == "compare" or not ranked or not _exact_match(ranked[0])
+    if needs_caveat and _fits({**result, "limitations": reserve}, budget):
         result["limitations"] = reserve
     reserved = (
         _reserve_named_sources(db, ranked, budget, _source_cost)
@@ -2073,12 +2575,25 @@ def context(
         # Repeated boilerplate in a large class can drown out a method that
         # matches more distinct query terms. Explicit identifiers still win.
         diverse = mode == "research" and hit["kind"] == "class" and focus is None
-        windows = list(_windows(lines, start, end, terms, ranges[key], focus, diverse))
-        if not windows:
-            continue
         capacity = max(
             1, min(32 if guided and _source_anchor(hit) else 48, budget // 60)
         )
+        # A long declaration can repeat the subject throughout its fields.
+        # For behavior questions prefer distinct calls near a decision.
+        calls, decisions = None, ()
+        if (
+            mode == "explain"
+            and intent in {"auto", "behavior", "compare"}
+            and hit["kind"] in {"class", "method", "function"}
+            and not _exact_match(hit)
+            and end - start >= capacity
+        ):
+            calls, decisions = _branch_calls(lines, start, end, terms, hit["path"])
+        windows = list(
+            _windows(lines, start, end, terms, ranges[key], focus, diverse, calls)
+        )
+        if not windows:
+            continue
         implementation = None
         if mode == "research" and (
             _source_anchor(hit) or hit["name"] in source_names and not _is_test(hit)
@@ -2087,7 +2602,7 @@ def context(
                 lines, hit, ignore_stubs=_source_cost is not None
             )
         excerpts = (
-            _source_excerpt(lines, windows, size, implementation, diverse)
+            _source_excerpt(lines, windows, size, implementation, diverse, decisions)
             for size in dict.fromkeys((capacity, capacity // 2, capacity // 4, 1))
             if size > 0
         )
@@ -2142,10 +2657,27 @@ def context(
                 excerpts = chain((preferred,), excerpts)
         for excerpt in excerpts:
             first, last = excerpt[0][0], excerpt[-1][0]
+            complete = first == hit["start"] and last == hit["end"]
+            if hit.get("role") == "http" and not complete:
+                continue
             evidence = _cited_excerpt(hit, file_digest, excerpt)
+            if "diagnostics" in result:
+                evidence.update(
+                    symbol_id=hit["id"],
+                    rank=hit.get("rank"),
+                    lexical_rank=hit.get("lexical_rank"),
+                    score=hit["score"],
+                    truncated=not complete,
+                )
+                if "role" in hit:
+                    evidence["role"] = hit["role"]
             if _source_cost is not None:
                 evidence["symbol_id"] = hit["id"]
             fits = source_fits if _source_cost is not None else None
+            if hit.get("role") == "http" and not _fits(
+                {**result, "evidence": [*result["evidence"], evidence]}, allowance
+            ):
+                continue
             if _fit_excerpt(result, evidence, allowance, terms, fits):
                 ranges[key].append((first, last))
                 included = result["evidence"][-1]
@@ -2172,8 +2704,21 @@ def context(
         if visible
         else ["No source excerpt fit the budget."]
         if ranked
+        else ["No candidate matched in scope. Check filters or broaden the query."]
+        if repos is not None
         else ["No candidate matched the query."]
     )
+    if intent == "compare" and repos and repos.roots:
+        missing = set(repos.roots) - {hit["repo"] for hit in visible}
+        if missing:
+            names = ", ".join(sorted(missing))
+            result["limitations"] = [
+                f"No evidence shown for {names}. Check scope or increase budget."
+            ]
+    elif hints and any(hit["repo"] not in hints for hit in visible):
+        result["limitations"] = [
+            "No match in the named repository. Showing other repositories."
+        ]
     if not _fits(result, budget):
         result["limitations"] = ["Verify that these excerpts cover the query."]
     if not _fits(result, budget):

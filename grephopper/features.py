@@ -9,6 +9,8 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import PurePosixPath
 
+from .scope import CAMEL_BOUNDARY
+
 _CONTAINERS = {
     "app",
     "apps",
@@ -25,14 +27,13 @@ _CONTAINERS = {
     "src",
 }
 _TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
-_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _WORDS = re.compile(r"[^\W_]+")
 _TEST_FILE = re.compile(r"(^|[_.-])(tests?|specs?)([_.-]|$)", re.IGNORECASE)
 _PREFIX = "module_"
 
 
 def _words(text):
-    return _WORDS.findall(_CAMEL.sub(" ", text).casefold())
+    return _WORDS.findall(CAMEL_BOUNDARY.sub(" ", text).casefold())
 
 
 def _group(repo, path):

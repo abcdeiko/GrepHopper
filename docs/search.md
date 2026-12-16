@@ -2,6 +2,10 @@
 
 GrepHopper searches identifiers, paths, symbol summaries, and indexed source. It splits camelCase and snake_case and ranks matches using field weights and inverse document frequency. English and Russian aliases cover common development and product terms. Graph relationships bring in relevant neighboring symbols. One file receives a smaller ranking advantage after it has appeared in the results.
 
+Russian descriptions work without an installed model. Query expansion recognizes inflections and phrases such as `резервная копия` and `часовой пояс`. For questions with several distinct concepts, GrepHopper checks up to 300 lexical candidates for matches in declarations and called names before graph expansion. Repeating a synonym does not count as another concept. A recognized leading repository label such as `mobile-client` selects the preferred scope and stays out of the ranking query. Use `repo` for strict isolation.
+
+For long Swift, Kotlin, Go and Rust symbols, explain mode favors excerpts that show a condition followed by distinct relevant method calls together. The normal excerpt size and token budget still apply. These search and excerpt changes work on existing indexes.
+
 Run searches against a previously configured workspace.
 
 ```bash
@@ -13,6 +17,37 @@ grephopper get_context 'What calls restorePurchases and which tests cover it?' -
 Search returns candidate symbols with ranking reasons. Context returns excerpts with repository, path, inclusive line range, and source digest. Excerpts of oversized single lines also give inclusive character columns. It estimates the size of its JSON payload at one token per three UTF-8 bytes. The exact token count depends on the client and tokenizer. Context modes for changes can promote likely test files. Treat graph links as hypotheses and check important relationships in source.
 
 Search postings and embedding vectors live in the workspace SQLite database. Changes to source digests, symbol metadata, and optional source-backed descriptions update the affected postings and invalidate their vectors. A model-generated description helps locate source. Use the source excerpt to verify its claims. Verified memory participates only when all recorded source digests still match the index.
+
+## Choose a repository and inspect a result
+
+`search`, `get_context` and `grep` accept the same optional filters in MCP and the CLI.
+Use absolute indexed roots from `overview`. Supply either `repo` or `repos`. The latter
+is a list of up to 50 roots in MCP and a repeatable option on the command line.
+
+```bash
+grephopper get_context 'Как создаётся метка?' --repo /projects/android --language kotlin --source code
+grephopper get_context 'Create a label' --intent compare --repos /projects/ios --repos /projects/android
+grephopper grep sendLabel --whole-identifier --path-glob '**/src/main/**'
+grephopper search LabelEditor --intent definition --diagnostics
+grephopper search LabelEditor --intent usages --source tests
+grephopper read --symbol-id "$SYMBOL_ID"
+```
+
+Set `SYMBOL_ID` to a search result's `id` before the last command.
+MCP field names use underscores, for example `whole_identifier` and `symbol_id`.
+
+- Explicit filters apply together before candidate limits and pagination. A graph expansion stays inside the same filters. Verified notes require every source to qualify. A repository name in a question gives a preference. If GrepHopper falls back to another repository, the reasons indicate this.
+- `language` accepts a file extension or a language name such as `swift`, `kotlin` or `python`. `path_glob` and `exclude_glob` match the full relative path case-sensitively. A star can span directories. Leading `**/` also matches files at the root. `source` selects `code`, `tests` or `docs` using file names, directories and extensions.
+- `grep` stays literal and case-sensitive. `whole_identifier` checks word boundaries. Follow `next_offset` on the same snapshot with unchanged filters. The default page contains up to 20 lines and the maximum is 50.
+- `read` accepts either `path` or `symbol_id`. It returns inclusive lines, the file digest and `next_start` for continuing. A path defaults to 100 lines. A symbol defaults to its indexed span, capped at 300 lines per request. A missing path can produce suggestions within the selected root. Refresh the index before searching after a parser upgrade.
+
+## Search intent and diagnostics
+
+`intent` defaults to `auto`. Use `definition` for exact declarations, `usages` for indexed callers and references, `tests` for test sources, `behavior` to look for an operation or `compare` to interleave independent searches per repository. Prefer an exact name when requesting usages. Bare names may match several implementations. A call site is evidence of a name in use, and its runtime target can remain ambiguous.
+
+For questions such as `POST /v2/labels`, GrepHopper checks the HTTP method and route together. It recognizes common literal request calls, adjacent method and path properties, and simple path parameters. Dynamically assembled requests may be absent. Use literal `grep` for unrestricted text matches.
+
+By default `search` returns a list. With `diagnostics=true` it returns `hits`, `diagnostics` and `limitations`. Inspect the lexical rank, final rank, score and number of earlier results from the same file. A missing lexical rank is possible for candidates from other sources. Counts refer to the bounded candidate pools. With diagnostics enabled, `get_context` includes retrieval information and identifies the symbol and rank for each cited range when space permits. Diagnostics share the context budget with the excerpts.
 
 ## Optional embeddings
 

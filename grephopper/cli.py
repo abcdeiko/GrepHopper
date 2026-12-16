@@ -122,13 +122,22 @@ def parser():
                 continue
             arg = key if key in spec["inputSchema"]["required"] else "--" + key
             opts = {"default": argparse.SUPPRESS, "help": field.get("description")}
-            if field["type"] == "boolean":
+            # Keep the original positional path when reading by file.
+            if name == "read" and key == "path":
+                arg = key
+                opts["nargs"] = "?"
+            elif field["type"] == "array":
+                opts["action"] = "append"
+            elif field["type"] == "boolean":
                 opts["action"] = "store_true"
             elif field["type"] == "integer":
                 opts["type"] = int
             if "enum" in field:
                 opts["choices"] = field["enum"]
-            cmd.add_argument(arg, **opts)
+            flags = [arg]
+            if arg.startswith("--") and "_" in key:
+                flags.append("--" + key.replace("_", "-"))
+            cmd.add_argument(*flags, **opts)
     return p
 
 

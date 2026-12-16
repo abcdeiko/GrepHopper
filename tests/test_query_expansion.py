@@ -25,6 +25,82 @@ def test_en_and_identifier_queries_skip_translation():
         assert not translation.expand("ПолучитьЗаказ", "/unused")
 
 
+def test_inflections_and_phrases_expand_only_on_the_query_side():
+    for phrase in ("резервная копия", "резервной копии", "резервным копированием"):
+        assert "backup" in search._query_terms(phrase)
+    assert "backup" not in search._query_terms("резервная очередь и копия")
+    assert "backup" not in search._terms("резервная копия")
+    assert "timezon" in search._query_terms("смена часового пояса")
+    assert "creat" in search._query_terms("при создании")
+    assert "backup" not in search._query_terms("createCopy")
+    assert search._query_terms("backup резервной копии")["backup"] == 1
+
+
+def test_repository_label_is_not_a_keyword_or_a_translation_input():
+    question = "Which operation applies the settings?"
+    labelled = f"device-client {question}"
+    assert search._content_query(labelled, ["/src/device-client"]) == question
+    assert search._content_query(labelled, []) == labelled
+    assert (
+        search._content_query("server settings", ["/src/server"]) == "server settings"
+    )
+    assert search._content_query(labelled, ["/a", "/b"]) == labelled
+
+
+def test_description_groups_do_not_count_repeated_synonyms_or_lose_literals():
+    query = "Где при удалении правила обновляется кэш?"
+    groups = search._description_groups(query, search._query_terms(query))
+    repeated = query + " удалить удаление удалить"
+    assert search._description_groups(repeated, search._query_terms(repeated)) == groups
+    assert sum("remov" in group for group in groups) == 1
+    with_options = query + " True False None null nil"
+    terms = search._query_terms(with_options)
+    assert "true" in terms
+    assert search._description_groups(with_options, terms) == groups
+    mixed = search._query_terms("Как устроен список Dict?")
+    assert mixed["dict"] == 1
+    assert 0 < mixed["list"] < search._query_terms("список")["list"]
+
+
+def test_multiple_clues_rescue_the_called_action_before_top_k(tmp_path, monkeypatch):
+    for name in (
+        "GREPHOPPER_TRANSLATE_DIR",
+        "GREPHOPPER_RERANK_DIR",
+        "GREPHOPPER_E5_DIR",
+        "GREPHOPPER_EMBED_MODEL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    root = tmp_path / "device-client"
+    root.mkdir()
+    # More than a normal five-result search's initial forty candidates.
+    (root / "other.py").write_text(
+        "".join(f"def delete_rule_{i}():\n    delete_rule()\n" for i in range(60))
+    )
+    (root / "actions.py").write_text(
+        "def apply():\n    api.delete_rule()\n    cache.refresh()\n"
+    )
+    other = tmp_path / "server"
+    other.mkdir()
+    (other / "server.py").write_text(
+        "def delete_rule_refresh_cache():\n    cache.refresh()\n"
+    )
+    db = workspace.connect(tmp_path / "db.sqlite3")
+    try:
+        workspace.refresh(db, [str(root), str(other)], "native")
+        query = "Где обновляется кэш после удаления правила?"
+        scoped = search.search(db, query, limit=5, repo=str(root))
+        preferred = search.search(db, f"{root.name} {query}", limit=5)
+        assert scoped[0]["name"] == "apply"
+        assert any("coverage" in reason for reason in scoped[0]["reasons"])
+        assert [x["id"] for x in scoped] == [x["id"] for x in preferred]
+        assert all(hit["repo"] == str(root) for hit in scoped)
+        context = search.context(db, query, repo=str(root), budget=600)
+        assert "cache.refresh()" in context["evidence"][0]["text"]
+        assert search._tokens(context) <= context["estimated_tokens"] <= 600
+    finally:
+        db.close()
+
+
 def test_context_reports_local_expansion(tmp_path):
     root = Path(tmp_path).resolve()
     (root / "orders.py").write_text("def restorePurchases(): return 404\n")

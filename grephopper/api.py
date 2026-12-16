@@ -23,6 +23,31 @@ def obj(props, required):
 Q = string("Natural-language question or code identifier")
 P = string("Exact repository-relative indexed path")
 R = string("Absolute indexed repository root")
+SCOPE = dict(
+    repo=R,
+    repos=dict(
+        type="array",
+        items=R,
+        minItems=1,
+        maxItems=50,
+        description="Absolute indexed roots instead of repo. Repeat --repos in the CLI.",
+    ),
+    language=string("Restrict results to one language, e.g. kotlin or swift"),
+    path_glob=string("Include matching repository-relative paths"),
+    exclude_glob=string("Exclude matching repository-relative paths"),
+    source=dict(type="string", enum=["code", "tests", "docs"]),
+)
+SEARCH_OPTIONS = dict(
+    **SCOPE,
+    intent=dict(
+        type="string",
+        default="auto",
+        enum=["auto", "definition", "usages", "behavior", "tests", "compare"],
+    ),
+    diagnostics=dict(
+        type="boolean", default=False, description="Include retrieval diagnostics"
+    ),
+)
 LIMIT = integer(1, 50)
 DEPTH = integer(1, 5)
 BUDGET = integer(256, 32000)
@@ -106,7 +131,17 @@ TOOLS = {
     "grep": (
         ws.grep,
         "Find literal case-sensitive text in indexed lines, including punctuation.",
-        dict(query=Q, limit=LIMIT, offset=integer(0, 100000000)),
+        dict(
+            query=Q,
+            limit=dict(LIMIT, default=20),
+            offset=dict(integer(0, 100000000), default=0),
+            whole_identifier=dict(
+                type="boolean",
+                default=False,
+                description="Require identifier boundaries on both sides of the match",
+            ),
+            **SCOPE,
+        ),
     ),
     "topics": (
         knowledge.topics,
@@ -126,17 +161,24 @@ TOOLS = {
     "search": (
         search.search,
         "Rank matching symbols across indexed repositories. Read source before relying on matches.",
-        dict(query=Q, limit=LIMIT),
+        dict(query=Q, limit=dict(LIMIT, default=10), **SEARCH_OPTIONS),
     ),
     "get_context": (
         search.context,
         "Collect cited code and verified memory for a task under an estimated token budget.",
-        dict(query=Q, budget=BUDGET, mode=MODE),
+        dict(query=Q, budget=BUDGET, mode=MODE, **SEARCH_OPTIONS),
     ),
     "read": (
         ws.read,
-        "Read exact lines of one indexed file. Specify repo for ambiguous paths.",
-        dict(path=P, repo=R, start=integer(1, 100000000), end=integer(1, 100000000)),
+        "Read by path or symbol_id from search. Lines are inclusive, up to 300. "
+        "Defaults to 100 lines by path or the symbol's span. Continue at next_start.",
+        dict(
+            path=P,
+            symbol_id=string("Exact symbol ID instead of path"),
+            repo=R,
+            start=integer(1, 100000000),
+            end=integer(1, 100000000),
+        ),
     ),
     "trace": (
         research.trace,
@@ -187,10 +229,13 @@ def schema(name, synthesis=False, *, projects=None):
         props.pop("synthesize", None)
     params = inspect.signature(fn).parameters
     required = [k for k in props if params[k].default is inspect.Parameter.empty]
+    inputs = obj(props, required)
+    if name == "read":
+        inputs["oneOf"] = [{"required": ["path"]}, {"required": ["symbol_id"]}]
     return dict(
         name=name,
         description=desc,
-        inputSchema=obj(props, required),
+        inputSchema=inputs,
         annotations=dict(
             readOnlyHint=name not in WRITES,
             openWorldHint=False
@@ -255,7 +300,7 @@ def invoke_project(projects, name, args):
         return dict(meta, result=invoke(db, name, args))
 
 
-def validate(value, schema):
+def validate(value, schema, field="value"):
     kind = schema["type"]
     typ = {
         "object": dict,
@@ -273,15 +318,23 @@ def validate(value, schema):
             raise ValueError(
                 f"Unexpected arguments {sorted(extra)}, missing {sorted(missing)}"
             )
+        if "oneOf" in schema:
+            choices = [item["required"][0] for item in schema["oneOf"]]
+            if sum(key in value for key in choices) != 1:
+                raise ValueError("Provide exactly one of " + ", ".join(choices))
         for key, item in value.items():
-            validate(item, schema["properties"][key])
+            validate(item, schema["properties"][key], key)
     if kind == "array":
         if not schema["minItems"] <= len(value) <= schema["maxItems"]:
             raise ValueError("Invalid list length")
         for item in value:
             validate(item, schema["items"])
     if kind == "integer" and not schema["minimum"] <= value <= schema["maximum"]:
-        raise ValueError(f"Expected {schema['minimum']}..{schema['maximum']}")
+        low, high = schema["minimum"], schema["maximum"]
+        raise ValueError(
+            f"Expected {low}..{high}, got {field}={value}. "
+            f"Retry with {field}={min(high, max(low, value))}"
+        )
     if kind == "string" and not schema.get("minLength", 0) <= len(value) <= schema.get(
         "maxLength", 4096
     ):

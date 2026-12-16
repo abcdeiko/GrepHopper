@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 from collections import Counter
@@ -12,6 +13,7 @@ from pathlib import Path
 from . import index, knowledge
 from . import memory as archive
 from .lines import physical_lines
+from .scope import make_scope, sql_scope
 
 
 def connect(path):
@@ -111,36 +113,90 @@ def refresh(db, roots, graph=None):
 def source(db, path, repo=""):
     rows = db.execute(
         """SELECT repo,path,digest FROM files
-        WHERE path=? AND (?='' OR repo=?) LIMIT 2""",
+        WHERE path=? AND (?='' OR repo=?) ORDER BY repo LIMIT 5""",
         (path, repo, repo),
     ).fetchall()
-    if len(rows) != 1:
+    if len(rows) == 1:
+        return dict(rows[0])
+    if rows:
+        choices = [row["repo"] for row in rows]
+        raise ValueError(f"Ambiguous path {path!r}. Specify repo from {choices}")
+
+    # Suggest only indexed paths in the selected repo. Never open a guessed file.
+    target = Path(path)
+    if not index.eligible(target):
+        raise ValueError(f"Path excluded by indexing rules: {path!r}")
+    suffix = "/" + target.name
+    choices = db.execute(
+        """SELECT repo,path FROM files
+        WHERE (path=? OR substr(path, ?)=?) AND (?='' OR repo=?)
+        ORDER BY repo,path LIMIT 5""",
+        (target.name, -len(suffix), suffix, repo, repo),
+    ).fetchall()
+    if not choices:
+        choices = db.execute(
+            """SELECT repo,path,name,start,id AS symbol_id FROM symbols
+            WHERE name=? AND kind NOT IN ('file','chunk','section')
+            AND (?='' OR repo=?) ORDER BY repo,path,start,id LIMIT 5""",
+            (target.stem, repo, repo),
+        ).fetchall()
+    message = f"Indexed path not found: {path!r}"
+    if repo:
+        message += f" in repo {repo!r}"
+    if choices:
+        suggestions = json.dumps(list(map(dict, choices)), ensure_ascii=False)
+        message += f". Candidates: {suggestions}"
+    raise ValueError(message)
+
+
+def read(db, path="", repo="", start=None, end=None, *, symbol_id=""):
+    if bool(path) == bool(symbol_id):
+        raise ValueError("Provide exactly one of path or symbol_id")
+    symbol = None
+    if symbol_id:
+        symbol = db.execute(
+            """SELECT repo,path,start,end FROM symbols
+            WHERE id=? AND (?='' OR repo=?)""",
+            (symbol_id, repo, repo),
+        ).fetchone()
+        if not symbol:
+            raise ValueError("Unknown symbol_id in the selected scope. Repeat search.")
+        repo, path = symbol["repo"], symbol["path"]
+    if start is None:
+        start = symbol["start"] if symbol else 1
+    if symbol and not symbol["start"] <= start <= symbol["end"]:
+        raise ValueError(f"Start outside symbol. Retry with start={symbol['start']}")
+    limit = min(start + 299, symbol["end"]) if symbol else max(1, start) + 299
+    if end is None:
+        end = limit if symbol else start + 99
+    if start < 1 or not start <= end <= limit:
         raise ValueError(
-            "Expected one indexed file. Use its exact relative path and absolute repo for ambiguous matches."
+            f"Request 1 to 300 consecutive lines (inclusive). Got start={start}, end={end}. "
+            f"Retry with start={max(1, start)}, end={limit}"
         )
-    return dict(rows[0])
-
-
-def read(db, path, repo="", start=1, end=None):
-    end = start + 99 if end is None else end
-    if start < 1 or end < start or end - start >= 300:
-        raise ValueError("Request 1 to 300 consecutive lines")
     ref = source(db, path, repo)
     body = db.execute(
         "SELECT body FROM files WHERE repo=? AND path=?", (ref["repo"], path)
     ).fetchone()[0]
     lines = physical_lines(body)
     if start > len(lines):
-        raise ValueError("Start is beyond the file")
+        raise ValueError(f"start={start} exceeds file length of {len(lines)} lines")
     snippet = lines[start - 1 : end]
     while len(snippet) > 1 and sum(map(len, snippet)) > 32000:
         snippet.pop()
     if len(snippet[0]) > 32000:
         raise ValueError("First line too long")
+    if symbol:
+        ref.update(
+            symbol_id=symbol_id, symbol_start=symbol["start"], symbol_end=symbol["end"]
+        )
+    last = start + len(snippet) - 1
+    final = symbol["end"] if symbol else len(lines)
     return dict(
         ref,
         start=start,
-        end=start + len(snippet) - 1,
+        end=last,
+        next_start=last + 1 if last < final else None,
         total_lines=len(lines),
         text="\n".join(snippet),
     )
@@ -235,20 +291,47 @@ def overview(db):
     )
 
 
-def grep(db, query, limit=20, offset=0):
+def grep(
+    db,
+    query,
+    limit=20,
+    offset=0,
+    *,
+    repo="",
+    repos=None,
+    language="",
+    path_glob="",
+    exclude_glob="",
+    source="",
+    whole_identifier=False,
+):
     """Literal, case-sensitive lookup over indexed text, with stable pagination."""
     if not query or "\n" in query or "\r" in query:
         raise ValueError("Supply a single nonempty line")
+    exact = (
+        re.compile(r"(?<!\w)" + re.escape(query) + r"(?!\w)")
+        if whole_identifier
+        else None
+    )
+    scope = make_scope(repo, repos, language, path_glob, exclude_glob, source)
+    where, args = sql_scope(db, scope, alias="f")
     results = []
     skip = offset
     for row in db.execute(
-        "SELECT repo,path,digest,body FROM files WHERE instr(body,?)>0 ORDER BY repo,path",
-        (query,),
+        f"""SELECT repo,path,digest,body FROM files f
+        WHERE 1 {where} AND instr(body,?)>0 ORDER BY repo,path""",
+        (*args, query),
     ):
         for line_no, line in enumerate(physical_lines(row["body"]), 1):
-            pos = line.find(query)
-            if pos < 0:
-                continue
+            if exact:
+                match = exact.search(line)
+                if not match:
+                    continue
+                pos = match.start()
+            else:
+                pos = line.find(query)
+                if pos < 0:
+                    continue
             if skip:
                 skip -= 1
                 continue

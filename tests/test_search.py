@@ -1127,6 +1127,9 @@ class SearchTest(unittest.TestCase):
             evidence["text"],
             source[evidence["column_start"] - 1 : evidence["column_end"]],
         )
+        traced = context(self.db, "specialIdentifier", 450, diagnostics=True)
+        self.assertTrue(traced["evidence"][0]["truncated"])
+        self.assertIn("specialIdentifier", traced["evidence"][0]["text"])
 
     def test_qualified_method_lookup_and_owner_rename(self):
         for key, owner in [("a", "Widget"), ("b", "Gadget")]:
