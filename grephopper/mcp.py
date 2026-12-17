@@ -12,6 +12,21 @@ def error(uid, code, message):
     return dict(jsonrpc="2.0", id=uid, error=dict(code=code, message=message))
 
 
+def _revision_hint(name, args, projects, allow_revisions):
+    if name not in api.REVISION_TOOLS or not isinstance(args, dict):
+        return ""
+    if "ref" not in args and "revision" not in args:
+        return ""
+    if projects is not None:
+        return ". Use list_branches, then pass branch."
+    if allow_revisions:
+        return ". Pass revision to select a local commit." if "ref" in args else ""
+    return (
+        ". Local Git history is disabled. The server owner can enable revision "
+        "for a trusted client with serve --allow-revisions."
+    )
+
+
 def dispatch(
     req, call, write=False, synthesis=False, *, projects=None, allow_revisions=False
 ):
@@ -76,7 +91,8 @@ def dispatch(
         try:
             api.validate(args, schema(name)["inputSchema"])
         except ValueError as exc:
-            return error(uid, -32602, str(exc))
+            hint = _revision_hint(name, args, projects, allow_revisions)
+            return error(uid, -32602, str(exc) + hint)
         try:
             data = call(name, args)
             result = dict(

@@ -14,7 +14,7 @@ import urllib.request
 from functools import partial
 from pathlib import Path
 
-from .index import MAX_BYTES, PublishedIndex
+from .index import MAX_BYTES, PublishedIndex, path_exclusion
 from .lines import physical_lines
 from .research_model import ResearchModel
 
@@ -913,6 +913,14 @@ def review(
                         ],
                     }
                 )
+                if (
+                    status != "D"
+                    and (exclusion := path_exclusion(Path(path)))
+                    and not db.execute(
+                        "SELECT 1 FROM files WHERE repo=? AND path=?", (repo, path)
+                    ).fetchone()
+                ):
+                    changes[-1]["index_exclusion"] = exclusion
             untracked = _git(
                 repo, "ls-files", "--others", "--exclude-standard", "-z", "--", "."
             ).split("\0")

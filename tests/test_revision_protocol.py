@@ -25,6 +25,8 @@ class RevisionProtocolTests(unittest.TestCase):
             )
             with self.subTest(options=options):
                 tools = self.send("tools/list", **options)["result"]["tools"]
+                for tool in tools:
+                    self.assertNotIn("ref", tool["inputSchema"]["properties"])
                 available = {
                     t["name"]
                     for t in tools
@@ -45,6 +47,7 @@ class RevisionProtocolTests(unittest.TestCase):
                 )
                 if enabled:
                     self.call.assert_called_once_with("search", args)
+                    self.assertFalse(reply["result"]["isError"])
                     self.assertEqual(
                         json.loads(reply["result"]["content"][0]["text"]),
                         self.call.return_value,
@@ -53,6 +56,59 @@ class RevisionProtocolTests(unittest.TestCase):
                 else:
                     self.assertEqual(reply["error"]["code"], -32602)
                     self.call.assert_not_called()
+
+    def test_revision_hints_follow_server_mode(self):
+        disabled = (
+            "history is disabled",
+            "server owner",
+            "enable revision",
+            "trusted client",
+            "serve --allow-revisions",
+        )
+        published = ("list_branches", "pass branch")
+        projects = {"example": "uid"}
+        for key, options, hints in (
+            ("ref", {}, disabled),
+            ("revision", {}, disabled),
+            ("ref", dict(allow_revisions=True), ("Pass revision",)),
+            ("ref", dict(projects=projects), published),
+            ("revision", dict(projects=projects, allow_revisions=True), published),
+        ):
+            for name in ("read", "grep", "search", "get_context"):
+                with self.subTest(name=name, key=key, options=options):
+                    args = dict(path="retry.go") if name == "read" else dict(query="q")
+                    args[key] = "private-branch"
+                    reply = self.send(
+                        "tools/call", dict(name=name, arguments=args), **options
+                    )
+                    self.assertEqual(reply["error"]["code"], -32602)
+                    message = reply["error"]["message"]
+                    prefix = f"Unexpected arguments ['{key}'], missing []"
+                    self.assertTrue(message.startswith(prefix), message)
+                    self.assertNotIn(args[key], message)
+                    for hint in hints:
+                        self.assertIn(hint, message)
+                    if hints != disabled:
+                        self.assertNotIn("--allow-revisions", message)
+        self.call.assert_not_called()
+
+    def test_other_validation_messages_stay_unchanged(self):
+        for name, args, expected in (
+            (
+                "trace",
+                dict(query="q", ref="main"),
+                "Unexpected arguments ['ref'], missing []",
+            ),
+            ("read", dict(path="x", revision=""), "Invalid string length"),
+            ("grep", dict(query="q", revision="main", limit=True), "Expected integer"),
+            ("search", ["ref"], "Expected object"),
+        ):
+            with self.subTest(name=name, args=args):
+                reply = self.send(
+                    "tools/call", dict(name=name, arguments=args), allow_revisions=True
+                )
+                self.assertEqual(reply["error"], dict(code=-32602, message=expected))
+        self.call.assert_not_called()
 
     def test_handshake_and_missing_revision(self):
         response = self.send(
@@ -67,6 +123,9 @@ class RevisionProtocolTests(unittest.TestCase):
             "tools/call", dict(name="read", arguments=args), allow_revisions=True
         )
         self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(
+            reply["result"]["content"][0]["text"], "Git revision unavailable"
+        )
         self.call.assert_called_once_with("read", args)
 
     def test_invalid_args_never_reach_the_handler(self):

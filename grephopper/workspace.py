@@ -151,8 +151,11 @@ def source(db, path, repo=""):
 
     # Suggest only indexed paths in the selected repo. Never open a guessed file.
     target = Path(path)
-    if not index.eligible(target):
-        raise ValueError(f"Path excluded by indexing rules: {path!r}")
+    if exclusion := index.path_exclusion(target):
+        raise ValueError(
+            f"Path excluded by indexing rules: {path!r} "
+            f"(current source={exclusion['source']}, rule={exclusion['rule']})"
+        )
     suffix = "/" + target.name
     choices = db.execute(
         """SELECT repo,path FROM files

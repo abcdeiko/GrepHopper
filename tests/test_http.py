@@ -74,6 +74,12 @@ class LocalAPI(unittest.TestCase):
             _, page = post("read", path="code.py", start=201)
             self.assertEqual(page["end"], 250)
             self.assertEqual(page["provenance"], info)
+            for tool in ("trace", "impact"):
+                status, graph = post(tool, query="code.py")
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    graph["provenance_by_file"], {page["repo"]: {"code.py": info}}
+                )
             self.assertEqual(post("read", path="code.py", _provenance=True)[0], 400)
             self.assertEqual(post("remember")[0], 404)
             self.assertEqual(post("save_research", query="test")[0], 404)

@@ -225,8 +225,14 @@ class TrackingApp(unittest.TestCase):
         self.assertEqual([s["name"] for s in flow["steps"]], [METHOD, "amount"])
         self.assertFalse(value("flow", entry=METHOD)["result"]["steps"])
         for tool in ("trace", "impact"):
+            self.assertNotIn("revision", tools[tool]["properties"])
+            self.assertIn("branch", tools[tool]["properties"])
+            error = call(tool, query="amount", revision=sha)["error"]
+            self.assertEqual(error["code"], -32602)
             graph = value(tool, query="amount", branch=FEATURE)
-            self.assertEqual(graph["sha"], sha)
+            self.assertEqual((graph["branch"], graph["sha"]), (FEATURE, sha))
+            self.assertNotIn("provenance_by_file", graph)
+            self.assertNotIn("provenance_by_file", graph["result"])
             self.assertTrue(graph["result"]["edges"])
             self.assertNotIn("Reindex", str(graph["result"]["uncertainty"]))
 

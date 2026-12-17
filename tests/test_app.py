@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -132,6 +133,55 @@ class Application(unittest.TestCase):
             for name in ["trace", "impact", "research"]:
                 self.assertTrue(value(name, query="refund_subscription"))
 
+    def test_mcp_graph_provenance_matches_read_and_search(self):
+        git(self.a, "init", "-qb", "main")
+        handler = self.a / "handler.py"
+        handler.write_text("def handle_restore_purchase(): return False\n")
+        git(self.a, "add", ".")
+        git(self.a, "commit", "-qm", "base")
+        head = git(self.a, "rev-parse", "HEAD")
+        handler.write_text("def handle_restore_purchase(): return restore_purchase()\n")
+        (self.a / "test_handler.py").write_text(
+            "def test_handle_restore_purchase(): assert handle_restore_purchase()\n"
+        )
+
+        repo = str(self.a)
+        query = "restore_purchase"
+        base = dict(source="worktree", branch="main", head=head, dirty=True)
+        expected = {
+            "store.py": dict(base, file_state="matches_head"),
+            "handler.py": dict(base, file_state="modified"),
+            "test_handler.py": dict(base, file_state="untracked"),
+        }
+        with self.serve("--allow-revisions") as (tools, call, value):
+            hits = value("search", query=query)
+            self.assertEqual(
+                {(h["repo"], h["path"]): h["provenance"] for h in hits},
+                {(repo, path): version for path, version in expected.items()},
+            )
+            for path, version in expected.items():
+                page = value("read", repo=repo, path=path)
+                self.assertEqual(page["provenance"], version)
+            for tool in ("trace", "impact"):
+                with self.subTest(tool=tool):
+                    props = tools[tool]["inputSchema"]["properties"]
+                    self.assertNotIn("revision", props)
+                    error = call(tool, query=query, revision="HEAD")["error"]
+                    self.assertEqual(error["code"], -32602)
+                    graph = value(tool, query=query)
+                    if tool == "trace":
+                        nodes = graph["nodes"]
+                    else:
+                        nodes = graph["changed"] + graph["affected"]
+                        (test,) = graph["candidate_tests"]
+                        self.assertEqual(test["path"], "test_handler.py")
+                        self.assertIn(test, graph["affected"])
+                    self.assertCountEqual(
+                        [(n["repo"], n["path"]) for n in nodes],
+                        [(repo, path) for path in expected],
+                    )
+                    self.assertEqual(graph["provenance_by_file"], {repo: expected})
+
     def test_revision_cli_and_saved_roots_are_independent_of_refresh(self):
         git(self.a, "init", "-qb", "main")
         git(self.a, "add", ".")
@@ -194,9 +244,12 @@ class Application(unittest.TestCase):
 
     def test_mcp_git_provenance_and_cli_snapshot_after_branch_switch(self):
         path = self.a / "retry.go"
+        repo = str(self.a)
         branch = "feature/retry-policy"
         git(self.a, "init", "-q", "-b", "main")
-        path.write_text("package retry\nconst maxAttempts = 3\n")
+        committed = b"package retry\nconst maxAttempts = 3\n"
+        path.write_bytes(committed)
+        unchanged = self.file.read_bytes()
         git(self.a, "add", ".")
         git(self.a, "commit", "-qm", "base")
         main = git(self.a, "rev-parse", "HEAD")
@@ -204,41 +257,59 @@ class Application(unittest.TestCase):
         path.write_text("package retry\nconst maxAttempts = 5\n")
         git(self.a, "commit", "-qam", "feature")
         head = git(self.a, "rev-parse", "HEAD")
-        path.write_text("package retry\nconst maxAttempts = 7\n")
+        modified = b"package retry\nconst maxAttempts = 7\n"
+        path.write_bytes(modified)
+
+        def snapshot(tool, *, query=None, path=None, repo=None):
+            if tool == "read":
+                return self.cli("--snapshot", tool, path, "--repo", repo)
+            return self.cli("--snapshot", tool, query)
+
+        def check(invoke, root, retry_body, retry_state):
+            pages = {}
+            for name, query, body, file_state in (
+                (path.name, "maxAttempts", retry_body, retry_state),
+                (self.file.name, "restore_purchase", unchanged, "matches_head"),
+            ):
+                with self.subTest(
+                    snapshot=invoke is snapshot, branch=root["branch"], path=name
+                ):
+                    expected = dict(root, file_state=file_state)
+                    hit = invoke("search", query=query)[0]
+                    (match,) = invoke("grep", query=query)["matches"]
+                    page = invoke("read", path=name, repo=repo)
+                    pages[name] = page
+                    for item in (hit, match, page):
+                        self.assertEqual((item["repo"], item["path"]), (repo, name))
+                        self.assertEqual(item["provenance"], expected)
+                    self.assertEqual(page["text"], body.decode().rstrip())
+                    self.assertIn(match["text"], page["text"].splitlines())
+                    self.assertIn(query, match["text"])
+                    self.assertEqual(page["digest"], hashlib.sha256(body).hexdigest())
+                    self.assertEqual(match["digest"], page["digest"])
+                    for tool in ("trace", "impact"):
+                        graph = invoke(tool, query=query)
+                        self.assertEqual(
+                            graph["provenance_by_file"], {repo: {name: expected}}, tool
+                        )
+            return pages
 
         with self.serve() as (_, _, value):
             roots = value("overview")["repositories"]
-            repo = next(r for r in roots if r["repo"] == str(self.a))
             base = dict(source="worktree", branch=branch, head=head, dirty=True)
-            self.assertEqual(repo["provenance"], base)
-            query = "maxAttempts"
-            hit = value("search", query=query)[0]
-            match = value("grep", query=query)["matches"][0]
-            excerpt = value("get_context", query=query)["evidence"][0]
-            page = value("read", path=path.name)
-            for item in (hit, match, excerpt, page):
-                self.assertEqual(item["path"], path.name)
-                self.assertEqual(item["provenance"], dict(base, file_state="modified"))
-            for item in (match, excerpt, page):
-                self.assertIn("maxAttempts = 7", item["text"])
-                self.assertEqual(item["digest"], page["digest"])
+            client = next(r for r in roots if r["repo"] == repo)
+            self.assertEqual(client["provenance"], base)
+            saved = check(value, base, modified, "modified")
+            excerpt = value("get_context", query="maxAttempts")["evidence"][0]
+            self.assertIn("maxAttempts = 7", excerpt["text"])
+            for field in ("path", "digest", "provenance"):
+                self.assertEqual(excerpt[field], saved[path.name][field])
 
             git(self.a, "restore", "--", path.name)
             git(self.a, "switch", "-q", "main")
-            self.assertEqual(self.cli("--snapshot", "read", path.name), page)
-            fresh = value("read", path=path.name)
-            self.assertIn("maxAttempts = 3", fresh["text"])
-            self.assertNotEqual(fresh["digest"], page["digest"])
-            self.assertEqual(
-                fresh["provenance"],
-                dict(
-                    base,
-                    branch="main",
-                    head=main,
-                    dirty=False,
-                    file_state="matches_head",
-                ),
-            )
+            self.assertEqual(check(snapshot, base, modified, "modified"), saved)
+            fresh = dict(base, branch="main", head=main, dirty=False)
+            check(value, fresh, committed, "matches_head")
 
     def fake_codex(self):
         self.env.update(PATH=str(self.root), CODEX_HOME=str(self.root / "isolated"))

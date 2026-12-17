@@ -40,6 +40,57 @@ class RevisionApplication(unittest.TestCase):
             (self.a / "retry_test.go").read_bytes(),
         )
 
+    def test_nested_out_worktree_and_commit(self):
+        store = "src/adapters/out/store.go"
+        adapters = {
+            "src/adapters/in/handler.go": "HandleInvoice",
+            store: "SaveInvoice",
+            "src/adapters/out/store_test.go": "TestSaveInvoice",
+        }
+        for path, name in adapters.items():
+            file = self.a / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(f"package adapter\nfunc {name}() {{}}\n")
+        git(self.a, "add", "src")
+        git(self.a, "commit", "-qm", "adapters")
+        self.cli("index")
+        with self.serve("--allow-revisions") as (_, call, value):
+            page = value("grep", query="package adapter", limit=2)
+            paths = [m["path"] for m in page["matches"]]
+            self.assertEqual(page["next_offset"], 2)
+            page = value("grep", query="package adapter", offset=page["next_offset"])
+            paths.extend(m["path"] for m in page["matches"])
+            self.assertIsNone(page["next_offset"])
+            self.assertCountEqual(paths, adapters)
+            for path, name in adapters.items():
+                self.assertIn(name, value("read", path=path)["text"])
+
+            marker = "localInvoiceChange"
+            (self.a / store).write_text(
+                f"package adapter\nfunc SaveInvoice() {{ {marker}() }}\n"
+            )
+            changes = {c["path"]: c for c in value("review", base="HEAD")["changes"]}
+            self.assertEqual(changes[store]["status"], "M")
+            self.assertNotIn("index_exclusion", changes[store])
+            self.assertEqual(
+                changes[store]["base_comparison"]["coverage"], "name_candidates"
+            )
+            (match,) = value("grep", query=marker)["matches"]
+            local = value("read", path=store)
+            self.assertIn(marker, local["text"])
+            self.assertEqual(match["digest"], local["digest"])
+            self.assertEqual(local["provenance"]["file_state"], "modified")
+            head = dict(repo=self.repo, revision="HEAD")
+            committed = value("read", path=store, **head)["result"]
+            self.assertIn("SaveInvoice", committed["text"])
+            self.assertNotIn(marker, committed["text"])
+
+            new = "src/adapters/out/local_test.go"
+            (self.a / new).write_text("package adapter\nfunc TestLocal() {}\n")
+            state = value("read", path=new)["provenance"]["file_state"]
+            self.assertEqual(state, "untracked")
+            self.assertTrue(call("read", path=new, **head)["result"]["isError"])
+
     def test_revision_and_worktree_matrix(self):
         before = self.state()
         with self.serve("--allow-revisions") as (_, call, value):
@@ -88,9 +139,14 @@ class RevisionApplication(unittest.TestCase):
             for tool, params in (
                 ("read", {"path": "retry.go"}),
                 ("grep", {"query": "maxAttempts"}),
+                ("search", {"query": "maxAttempts"}),
+                ("get_context", {"query": "maxAttempts"}),
             ):
                 error = call(tool, repo=self.repo, revision="missing", **params)
                 self.assertTrue(error["result"]["isError"])
+                self.assertIn(
+                    "Git revision unavailable", error["result"]["content"][0]["text"]
+                )
                 self.assertNotIn("maxAttempts = 7", str(error))
         self.assertEqual(self.state(), before)
 

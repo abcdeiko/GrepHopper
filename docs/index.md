@@ -6,6 +6,14 @@ The extension allowlist in `grephopper/index.py` includes common source language
 
 Each refresh checks the file list, inode, size and nanosecond modification/change times. New or changed candidates are hashed with SHA-256 over raw bytes. Only changed content is reparsed, deleted paths are removed and unchanged symbols retain IDs. GrepHopper relinks changed symbols and names whose definitions appear, disappear or become ambiguous. Unchanged callers of those names are included. Parser upgrades can rebuild the graph. Concurrent edits can require another refresh.
 
+### Nested output directories
+
+The built-in `out/` exclusion applies only at the top level of each configured root, ignoring case. With `--root src`, `adapters/out/store.go` is eligible. With `--root src/adapters`, the same file is under the excluded top-level `out/`. Other rules still apply at every depth, including the `build/` filter.
+
+Before refreshing, check for build products such as `module/out/runtime.yaml`. GrepHopper stores eligible files in plaintext. Git ignore rules can keep untracked artifacts out of the index. They do not hide tracked files. A normal refresh picks up newly eligible paths. New Git snapshots use the same path rules, but `track sync` can reuse a previously published index for an unchanged SHA.
+
+When a path matches a built-in filter, a failed `read` names the current rule. For tracked changes missing from the index, `review` can return `changes[].index_exclusion` with `source` and `rule`, for example `{"source":"builtin","rule":"directory:build"}`. This describes the current path policy. It does not establish whether the file exists or why a previous snapshot omitted it. Deletions and paths with no matching rule omit this field.
+
 ## Local source provenance
 
 Working tree queries in CLI, MCP and HTTP return `provenance` from the same SQLite snapshot as the code. Each refresh samples Git before and after the inventory and checks file stamps again. If it detects a concurrent change, it retries once. A second mismatch aborts the refresh and preserves the previous snapshot. Branch switches or commits can update provenance even when `changed=0`. CLI `--snapshot` retains the stored values. Older databases report `source="unknown"` until refreshed.
@@ -14,6 +22,8 @@ For a Git worktree, `branch` and `head` identify the checked-out branch and full
 
 - `dirty` describes the configured root, including staged changes, deletions and nonignored untracked paths, even outside the index extension list. Changes inside submodules require separate roots. External clean and process filters are disabled during inspection, so the result can differ from a Git client using those filters.
 - `file_state` describes the whole file. For tracked paths GrepHopper compares the indexed bytes with the Git blob at the same path in `head`. The cached blob ID uses Git's object format. The existing `digest` remains the SHA-256 of the raw file. Checkout conversions such as CRLF can produce `modified` even when `dirty` is false. A change staged in Git can leave `dirty` true while the file on disk matches `head`.
+
+Local `trace` and `impact` return `provenance_by_file[repo][path]` for each distinct file in the response. The value is the same object that `read` returns as `provenance` for that file in the same snapshot. The table covers `trace.nodes` and all of `impact.changed`, `affected`, `candidate_tests` and `candidates`, including ambiguous matches. An empty graph with no candidates returns an empty table. A missing or mismatched file record can produce `source="unknown"` and `head=null` even if the repository has a known commit.
 
 Published projects use the existing `project`, `branch` and `sha` fields around the result. They never inherit the state of a local checkout.
 

@@ -141,6 +141,25 @@ class TrackingGitTests(unittest.TestCase):
             remote.fetch(self.store, url)
         self.assertEqual(git(self.store, "for-each-ref", "--format=%(objectname)"), new)
 
+    def test_out_filter_uses_snapshot_root_for_local_and_published_blobs(self):
+        nested = "module/out/runtime.yaml"
+        body = b"mode: test\n"
+        for name in ("OUT/tracked.yaml", nested):
+            path = self.dev / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(body)
+        (self.dev / ".gitignore").write_text("module/out/\n")
+        git(self.dev, "add", "-f", ".")
+        git(self.dev, "commit", "-qm", "base")
+        sha = git(self.dev, "rev-parse", "HEAD")
+        git(self.dev, "push", "-q", "origin", "trunk")
+        for blobs in (
+            remote.local_blobs(self.dev, sha),
+            remote.blobs(self.server, sha),
+        ):
+            self.assertEqual({name: read() for name, _, read in blobs}, {nested: body})
+        self.assertEqual(list(remote.local_blobs(self.dev / "module", sha)), [])
+
     def test_local_blobs_are_relative_to_root_and_pinned_to_the_commit(self):
         root = self.dev / "selected [1]"
         root.mkdir()

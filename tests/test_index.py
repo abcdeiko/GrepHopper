@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from grephopper import index
+from tests.test_tracking_git import git
 
 
 class IndexTests(unittest.TestCase):
@@ -215,6 +216,35 @@ class IndexTests(unittest.TestCase):
         (self.root / "link.py").symlink_to(self.root / "keep.py")
         self.sync()
         self.assertEqual(self.results("SELECT path FROM files"), [("keep.py",)])
+
+    def test_out_filter_is_relative_to_each_plain_directory_root(self):
+        for name in ("out/x.go", "lib/OUT/x.go", "build/x.go", "src/generated.go"):
+            path = self.root / name
+            path.parent.mkdir(parents=True)
+            path.write_text("package x\n")
+        (self.root / "lib/keep.go").write_text("package x\n")
+        self.sync()
+        self.assertCountEqual(
+            self.results("SELECT path FROM files"),
+            [("lib/OUT/x.go",), ("lib/keep.go",)],
+        )
+        self.sync(self.root / "lib")
+        self.assertEqual(self.results("SELECT path FROM files"), [("keep.go",)])
+
+    def test_nested_out_respects_git_ignore_for_untracked_files(self):
+        git(self.root, "init", "-q")
+        name = "module/out/runtime.yaml"
+        path = self.root / name
+        path.parent.mkdir(parents=True)
+        path.write_text("mode: test\n")
+        self.sync()
+        self.assertEqual(self.results("SELECT path FROM files"), [(name,)])
+        (self.root / ".gitignore").write_text("module/out/\n")
+        self.sync()
+        self.assertEqual(self.results("SELECT path FROM files"), [])
+        git(self.root, "add", "-f", name)
+        self.sync()
+        self.assertEqual(self.results("SELECT path FROM files"), [(name,)])
 
     def test_physical_line_ranges_reindexed_from_v2(self):
         (self.root / "sample.py").write_text(

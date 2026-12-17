@@ -83,6 +83,10 @@ WRITES = frozenset({"remember", "save_research"})
 RESEARCH_TOOLS = frozenset({"research", "save_research"})
 REVISION_TOOLS = frozenset({"grep", "read", "search", "get_context"})
 PROVENANCE_TOOLS = REVISION_TOOLS | {"overview"}
+GRAPH_FILE_GROUPS = {
+    "trace": ("nodes",),
+    "impact": ("changed", "affected", "candidate_tests", "candidates"),
+}
 
 # A separate, closed set. Adding a local tool must never expose it to a
 # tracked-project server (in particular, review reads from the filesystem).
@@ -239,6 +243,11 @@ def schema(name, synthesis=False, *, projects=None, allow_revisions=False):
     fn, desc, props = TOOLS[name]
     if name == "overview":
         desc += " Each root includes indexed provenance (source, branch, head, dirty)."
+    elif name in GRAPH_FILE_GROUPS:
+        desc += (
+            " Look up each record's repo and path in provenance_by_file[repo][path] "
+            "for the indexed version and file_state relative to head."
+        )
     elif name in PROVENANCE_TOOLS:
         desc += (
             " Check provenance on each source file. head is the base commit and "
@@ -400,4 +409,15 @@ def invoke(db, name, args, synthesis=False, *, research_model=None):
     # Only the process owner can select a profile. It is never a tool argument.
     if name in RESEARCH_TOOLS and args.get("synthesize") and research_model is not None:
         return TOOLS[name][0](db, **args, research_model=research_model)
-    return TOOLS[name][0](db, **args)
+    result = TOOLS[name][0](db, **args)
+    if name in GRAPH_FILE_GROUPS and not isinstance(db, PublishedIndex):
+        # A file can appear in several nodes and in more than one impact group.
+        by_file = {}
+        for group in GRAPH_FILE_GROUPS[name]:
+            for record in result[group]:
+                repo, path = record["repo"], record["path"]
+                files = by_file.setdefault(repo, {})
+                if path not in files:
+                    files[path] = provenance.lookup(db, repo, path)
+        result["provenance_by_file"] = by_file
+    return result

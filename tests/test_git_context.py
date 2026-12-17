@@ -1,10 +1,11 @@
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from grephopper import git_context, index, provenance, workspace
+from grephopper import api, git_context, index, provenance, research, workspace
 from tests.test_tracking_git import git
 
 
@@ -36,6 +37,23 @@ class GitContextTests(unittest.TestCase):
     def info(self, path="retry.go", repo=None):
         ref = workspace.source(self.db, path, str(repo or self.repo))
         return provenance.lookup(self.db, **ref)
+
+    def graph(self, name, query, *files):
+        baseline = getattr(research, name)(self.db, query)
+        expected = {}
+        for repo, path in files:
+            source = api.invoke(self.db, "read", dict(repo=repo, path=path))
+            expected.setdefault(repo, {})[path] = source["provenance"]
+        with (
+            patch.object(provenance, "lookup", wraps=provenance.lookup) as lookup,
+            patch.object(subprocess, "Popen", wraps=subprocess.Popen) as process,
+        ):
+            result = api.invoke(self.db, name, dict(query=query))
+        process.assert_not_called()
+        self.assertCountEqual([c.args[1:] for c in lookup.call_args_list], files)
+        self.assertNotIn("provenance_by_file", baseline)
+        self.assertEqual(result, dict(baseline, provenance_by_file=expected))
+        return result
 
     def test_metadata_refresh_without_content_change(self):
         self.sync()
@@ -106,6 +124,67 @@ class GitContextTests(unittest.TestCase):
         self.assertEqual(self.info()["file_state"], "matches_head")
         self.assertEqual(self.info(repo=other)["branch"], "different")
         self.assertEqual(self.info(repo=other)["file_state"], "untracked")
+
+    def test_graph_distinguishes_candidates_with_identical_paths_and_bytes(self):
+        other = self.base / "other"
+        git(self.base, "init", "-q", "-b", "different", str(other))
+        self.file.write_text("package retry\nfunc RetryInvoice() {}\n")
+        (other / "retry.go").write_bytes(self.file.read_bytes())
+        self.sync(other)
+        files = ((str(self.repo), "retry.go"), (str(other), "retry.go"))
+        self.graph("trace", "RetryInvoice", *files)
+        ambiguous = self.graph("impact", "RetryInvoice", *files)
+        self.assertTrue(ambiguous["ambiguous"])
+        self.assertEqual(ambiguous["changed"], [])
+        self.assertEqual(len(ambiguous["candidates"]), 2)
+        candidate = ambiguous["candidates"][0]
+        exact = self.graph("impact", candidate["id"], (candidate["repo"], "retry.go"))
+        self.assertEqual(exact["resolution"], "exact")
+        self.assertEqual(exact["changed"], [candidate])
+        ranked = self.graph("impact", "retry invoice", *files)
+        self.assertEqual(ranked["resolution"], "search_candidate")
+        self.assertTrue(ranked["candidates"])
+
+    def test_graph_stale_digest_only_invalidates_one_file(self):
+        self.file.write_text(
+            "package retry\nfunc RetryInvoice() {}\n"
+            "func HandleInvoice() { RetryInvoice() }\n"
+        )
+        (self.repo / "retry_test.go").write_text(
+            'package retry\nimport "testing"\n'
+            "func TestHandleInvoice(t *testing.T) { HandleInvoice() }\n"
+        )
+        self.sync()
+        self.db.execute(
+            "UPDATE fc_file_provenance SET digest='stale' WHERE path='retry_test.go'"
+        )
+        repo = str(self.repo)
+        files = ((repo, "retry.go"), (repo, "retry_test.go"))
+        trace = self.graph("trace", "RetryInvoice", *files)
+        self.assertGreater(len(trace["nodes"]), len(files))
+        impact = self.graph("impact", "RetryInvoice", *files)
+        self.assertIn(impact["candidate_tests"][0], impact["affected"])
+        versions = impact["provenance_by_file"][repo]
+        self.assertEqual(
+            versions["retry.go"]["head"], git(self.repo, "rev-parse", "HEAD")
+        )
+        self.assertEqual(
+            versions["retry_test.go"],
+            dict(
+                source="unknown",
+                branch=None,
+                head=None,
+                dirty=None,
+                file_state="unknown",
+                reason="missing_snapshot",
+            ),
+        )
+
+    def test_empty_graph_has_empty_provenance(self):
+        self.sync()
+        for name in ("trace", "impact"):
+            with self.subTest(name=name):
+                self.graph(name, "NoSuchSymbolZzz")
 
     def test_legacy_and_stale_metadata_are_unknown_until_refresh(self):
         self.sync()

@@ -39,7 +39,7 @@ LANG = set(
 )
 SKIP = set(
     (
-        "node_modules vendor pods carthage deriveddata build dist out target "
+        "node_modules vendor pods carthage deriveddata build dist target "
         "__pycache__ venv coverage generated third_party"
     ).split()
 )
@@ -153,15 +153,28 @@ def _paths(root):
             yield rel
 
 
+def path_exclusion(path: Path) -> dict[str, str] | None:
+    """Return the first built-in path rule, without inspecting the filesystem."""
+    if path.is_absolute():
+        return dict(source="builtin", rule="absolute_path")
+    if path.suffix.lower() not in LANG | DOCS:
+        return dict(source="builtin", rule="unsupported_extension")
+    for depth, part in enumerate(path.parts):
+        if part.startswith("."):
+            return dict(source="builtin", rule="hidden_path")
+        name = part.lower()
+        # Nested out/ often contains outbound adapters and their tests.
+        if depth == 0 and name == "out":
+            return dict(source="builtin", rule="root_directory:out")
+        if name in SKIP:
+            return dict(source="builtin", rule=f"directory:{name}")
+        if PRIVATE.search(part):
+            return dict(source="builtin", rule="filtered_name")
+    return None
+
+
 def eligible(path):
-    return (
-        not path.is_absolute()
-        and path.suffix.lower() in LANG | DOCS
-        and not any(
-            part.startswith(".") or part.lower() in SKIP or PRIVATE.search(part)
-            for part in path.parts
-        )
-    )
+    return path_exclusion(path) is None
 
 
 def _read_file(path):

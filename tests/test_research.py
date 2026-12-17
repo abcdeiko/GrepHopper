@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from grephopper import api, codex_model, local_model, mcp, search
+from grephopper import api, codex_model, local_model, mcp, search, workspace
 from grephopper import research as r
 from grephopper.research_model import resolve
 
@@ -309,6 +309,51 @@ class ResearchTests(unittest.TestCase):
         self.assertTrue(changes["service.py"]["impact"]["candidate_tests"])
         failed = r.review(self.db, base="--help")
         self.assertTrue(failed["errors"])
+
+    def test_review_only_explains_current_rules_for_unindexed_changes(self):
+        self.git("init", "-q")
+        (self.root / "build").mkdir()
+        paths = ["build/generated.py", "build/present.py", "other.py"]
+        deleted = self.root / "build/deleted.py"
+        deleted.write_text("before\n")
+        for path in paths:
+            (self.root / path).write_text("before\n")
+        self.git("add", "-f", ".")
+        self.git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "initial",
+        )
+        deleted.unlink()
+        for path in paths:
+            (self.root / path).write_text("after\n")
+        # A previous index can contain a now-filtered path with no symbols.
+        self.db.execute(
+            "INSERT INTO files VALUES(?,?,?,?)",
+            (str(self.root), "build/present.py", "digest", "after\n"),
+        )
+        result = r.review(self.db)
+        self.assertFalse(result["errors"])
+        changes = {c["path"]: c for c in result["changes"]}
+        self.assertEqual(
+            changes["build/generated.py"]["index_exclusion"],
+            {"source": "builtin", "rule": "directory:build"},
+        )
+        for path in ("build/deleted.py", "build/present.py", "other.py"):
+            self.assertNotIn("index_exclusion", changes[path])
+        self.assertEqual(workspace.read(self.db, "build/present.py")["text"], "after")
+        with self.assertRaisesRegex(
+            ValueError,
+            r"^Path excluded by indexing rules: 'build/absent\.py'"
+            r".*source=builtin.*rule=directory:build",
+        ):
+            workspace.read(self.db, "build/absent.py")
+        with self.assertRaisesRegex(ValueError, "Indexed path not found"):
+            workspace.read(self.db, "src/adapters/out/store.py")
 
     def test_deleted_file_diff(self):
         self.git("init", "-q")
