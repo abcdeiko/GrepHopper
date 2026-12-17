@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from grephopper import api, search, workspace
+from tests.test_tracking_git import git
 
 
 class BehaviorSearch(unittest.TestCase):
@@ -161,3 +162,40 @@ fun update() { transport.send("PATCH", "/tags/1") }
         self.assertEqual(
             first["text"], workspace.read(self.db, symbol_id=top["id"])["text"]
         )
+
+    def test_api_provenance_follows_each_root_and_fits_the_budget(self):
+        git(self.b, "init", "-q", "-b", "feature/tags")
+        git(self.b, "add", ".")
+        git(self.b, "commit", "-qm", "tags")
+        head = git(self.b, "rev-parse", "HEAD")
+        workspace.refresh(self.db, [self.a, self.b], "native")
+        for query, roots, budget in (
+            ("Сравни создание меток в swift-app и mobile-app", {self.a, self.b}, 3000),
+            ("POST /tags", {self.b}, 256),
+        ):
+            for diagnostics in (False, True):
+                args = dict(query=query, diagnostics=diagnostics)
+                found = api.invoke(self.db, "search", args)
+                hits = found["hits"] if diagnostics else found
+                context = api.invoke(self.db, "get_context", dict(args, budget=budget))
+                self.assertLessEqual(
+                    search._tokens(context), context["estimated_tokens"]
+                )
+                self.assertLessEqual(context["estimated_tokens"], budget)
+                for rows in (hits, context["evidence"]):
+                    self.assertEqual({row["repo"] for row in rows}, roots)
+                    for row in rows:
+                        info = row["provenance"]
+                        if row["repo"] == self.b:
+                            self.assertEqual(info["head"], head)
+                            self.assertEqual(info["file_state"], "matches_head")
+                        else:
+                            self.assertEqual(info["source"], "directory")
+                            self.assertIsNone(info["head"])
+                if budget == 256:
+                    self.assertIn(
+                        'send("POST", "/tags")', context["evidence"][0]["text"]
+                    )
+                elif diagnostics:
+                    self.assertIn("diagnostics", context)
+                    self.assertEqual(context["evidence"][0]["rank"], 1)

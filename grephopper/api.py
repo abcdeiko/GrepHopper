@@ -1,9 +1,11 @@
 """Shared, bounded tool contract for CLI and MCP."""
 
 import inspect
+from functools import cache, partial
 
-from . import features, flows, knowledge, memory, research, search
+from . import features, flows, knowledge, memory, provenance, research, search
 from . import workspace as ws
+from .index import PublishedIndex
 
 
 def string(description, length=4096):
@@ -70,6 +72,7 @@ REF = obj(
 SOURCES = dict(type="array", items=REF, minItems=1, maxItems=30)
 WRITES = frozenset({"remember", "save_research"})
 RESEARCH_TOOLS = frozenset({"research", "save_research"})
+PROVENANCE_TOOLS = frozenset({"overview", "grep", "read", "search", "get_context"})
 
 # A separate, closed set. Adding a local tool must never expose it to a
 # tracked-project server (in particular, review reads from the filesystem).
@@ -224,6 +227,13 @@ def schema(name, synthesis=False, *, projects=None):
     if projects is not None:
         return _project_schema(name, projects)
     fn, desc, props = TOOLS[name]
+    if name == "overview":
+        desc += " Each root includes indexed provenance (source, branch, head, dirty)."
+    elif name in PROVENANCE_TOOLS:
+        desc += (
+            " Check provenance on each source file. head is the base commit and "
+            "file_state describes the indexed bytes relative to it."
+        )
     props = props.copy()
     if not synthesis:
         props.pop("synthesize", None)
@@ -260,7 +270,7 @@ def _project_schema(name, projects):
         )
     else:
         spec = schema(name)
-        spec["description"] += (
+        spec["description"] = TOOLS[name][1] + (
             " Returns the published project, branch, SHA, status and result."
         )
         spec["inputSchema"]["properties"]["branch"] = string(
@@ -345,6 +355,11 @@ def validate(value, schema, field="value"):
 
 def invoke(db, name, args, synthesis=False, *, research_model=None):
     validate(args, schema(name, synthesis)["inputSchema"])
+    if name in PROVENANCE_TOOLS and not isinstance(db, PublishedIndex):
+        # Scope the cache to one tool call. A refresh can change HEAD without
+        # changing any file digests. Published projects carry their own SHA.
+        lookup = cache(partial(provenance.lookup, db))
+        return TOOLS[name][0](db, **args, _provenance=lookup)
     # Only the process owner can select a profile. It is never a tool argument.
     if name in RESEARCH_TOOLS and args.get("synthesize") and research_model is not None:
         return TOOLS[name][0](db, **args, research_model=research_model)

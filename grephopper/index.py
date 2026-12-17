@@ -15,7 +15,7 @@ from bisect import bisect_left, bisect_right
 from functools import partial
 from pathlib import Path
 
-from . import go_symbols, js_symbols, routes
+from . import git_context, go_symbols, js_symbols, provenance, routes
 from .lines import normalize_newlines, physical_lines
 
 MAX_BYTES = 1024 * 1024
@@ -62,6 +62,7 @@ _EDGE_VIEW = """CREATE VIEW IF NOT EXISTS edge_evidence AS
 
 def init(db: sqlite3.Connection):
     db.row_factory = sqlite3.Row
+    provenance.init(db)
     routes.init(db)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS files(repo TEXT,path TEXT,digest TEXT,body TEXT,PRIMARY KEY(repo,path));
@@ -164,8 +165,8 @@ def _read_file(path):
         return f.read(MAX_BYTES + 1)
 
 
-def _disk_files(root):
-    for rel in _paths(root):
+def _disk_files(root, paths=None):
+    for rel in _paths(root) if paths is None else paths:
         path = Path(root, rel)
         try:
             st = path.lstat()
@@ -182,7 +183,7 @@ def _disk_files(root):
         yield rel, None, None
 
 
-def _inventory(db, roots, blobs=None):
+def _inventory(db, roots, candidates):
     old = {
         (r, p): (stamp, digest)
         for r, p, stamp, digest in db.execute(
@@ -191,8 +192,7 @@ def _inventory(db, roots, blobs=None):
     }
     changes, skipped, reparse = {}, 0, False
     for root in roots:
-        candidates = _disk_files(root) if blobs is None else blobs
-        for rel, fingerprint, read in candidates:
+        for rel, fingerprint, read in candidates[root]:
             key = (root, rel)
             if read is None:
                 skipped += 1
@@ -233,6 +233,39 @@ def _inventory(db, roots, blobs=None):
                 ) and previous_version.startswith(_STAMP_VERSION)
                 reparse |= old_digest is not None and old_parser and not parser_upgrade
     return changes, old, skipped, reparse
+
+
+def _local_inventory(db, roots):
+    # Git is outside the database lock. Verify both the checkout and the
+    # actual files: an already modified file can change without a status delta.
+    for _ in range(2):
+        snapshots = {root: git_context.capture(root) for root in roots}
+        paths = {
+            root: [p for p in sorted(snap.paths) if eligible(Path(p))]
+            for root, snap in snapshots.items()
+            if snap.source == "worktree"
+        }
+        stamps = {}
+
+        def scan(root):
+            for rel, stamp, read in _disk_files(root, paths.get(root)):
+                if root in paths:
+                    stamps[root, rel] = stamp
+                yield rel, stamp, read
+
+        result = _inventory(db, roots, {root: scan(root) for root in roots})
+        if all(
+            stamps[root, rel] == stamp
+            for root, names in paths.items()
+            for rel, stamp, _read in _disk_files(root, names)
+        ) and all(git_context.capture(root) == snapshots[root] for root in roots):
+            return result, snapshots
+        # Only fc_stat has been updated so far. Discard its new fingerprints
+        # before retrying or an outdated body could look up to date.
+        db.rollback()
+    raise ValueError(
+        "Checkout changed during indexing. Retry with a stable working tree."
+    )
 
 
 class _PythonRefs(set):
@@ -954,7 +987,12 @@ def sync(
         "SELECT revision FROM fc_generation WHERE id=1"
     ).fetchone()
     with db:
-        changes, removed, skipped, reparse = _inventory(db, roots, blobs)
+        if blobs is None:
+            inventory, snapshots = _local_inventory(db, roots)
+        else:
+            inventory = _inventory(db, roots, {roots[0]: blobs})
+            snapshots = {}
+        changes, removed, skipped, reparse = inventory
         rebuild = bool(changes or removed or not generation)
         incremental = rebuild and generation > 0 and not reparse
         if rebuild:
@@ -1001,6 +1039,7 @@ def sync(
                         key,
                     )
             _link(db, incremental=incremental)
+        provenance.record(db, snapshots, changes, removed)
         routes.refresh(
             db,
             len(roots) > 1,

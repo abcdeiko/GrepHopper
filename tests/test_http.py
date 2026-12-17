@@ -53,7 +53,13 @@ class LocalAPI(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(data["matches"][0]["line"], 5)
                 self.assertEqual(data["next_offset"], 6)
-                self.assertEqual(post("read", path="code.py", start=201)[1]["end"], 250)
+                info = data["matches"][0]["provenance"]
+                self.assertEqual(info["source"], "directory")
+                self.assertIsNone(info["dirty"])
+                _, page = post("read", path="code.py", start=201)
+                self.assertEqual(page["end"], 250)
+                self.assertEqual(page["provenance"], info)
+                self.assertEqual(post("read", path="code.py", _provenance=True)[0], 400)
                 self.assertEqual(post("remember")[0], 404)
                 self.assertEqual(post("save_research", query="test")[0], 404)
                 self.assertEqual(

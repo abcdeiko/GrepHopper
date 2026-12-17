@@ -63,9 +63,9 @@ class TrackingApp(unittest.TestCase):
             .strip()
         )
 
-    def push(self, branch, code):
-        (self.peer / "shop.py").write_text(code)
-        self.git(self.peer, "add", "shop.py")
+    def push(self, branch, code, path="shop.py"):
+        (self.peer / path).write_text(code)
+        self.git(self.peer, "add", path)
         self.git(self.peer, "commit", "-m", branch)
         self.git(self.peer, "push", "origin", "HEAD:refs/heads/" + branch)
         return self.git(self.peer, "rev-parse", "HEAD")
@@ -130,6 +130,32 @@ class TrackingApp(unittest.TestCase):
             (self.dev / "shop.py").read_bytes(),
             (self.dev / "untracked.py").read_bytes(),
         )
+
+    def test_project_mcp_reads_published_retry_policy(self):
+        path = "retry.go"
+        source = "package retry\nconst maxAttempts = {}\n"
+        published = []
+        for branch, count in (("main", 3), ("feature/retry-policy", 5)):
+            self.git(self.peer, "switch", "-c", branch)
+            sha = self.push(branch, source.format(count), path)
+            published.append((branch, sha, count))
+        (self.peer / path).write_text(source.format(7))
+        self.cli("track", "add", "backend", self.peer)
+        _, call, value = self.serve("--project", "backend")
+        for tool, args in (
+            ("grep", dict(query="maxAttempts")),
+            ("read", dict(path=path, start=2)),
+        ):
+            for branch, sha, count in published:
+                with self.subTest(tool=tool, branch=branch):
+                    reply = value(tool, branch=branch, **args)
+                    self.assertEqual((reply["branch"], reply["sha"]), (branch, sha))
+                    result = reply["result"]
+                    if tool == "grep":
+                        (result,) = result["matches"]
+                    self.assertEqual(result["text"], f"const maxAttempts = {count}")
+                    self.assertNotIn("provenance", result)
+            self.assertTrue(call(tool, branch="missing", **args)["result"]["isError"])
 
     def test_push_visible_in_running_mcp_and_cli(self):
         (self.dev / "shop.py").write_text("def dirty(): return 2\n")

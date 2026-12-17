@@ -149,7 +149,7 @@ def source(db, path, repo=""):
     raise ValueError(message)
 
 
-def read(db, path="", repo="", start=None, end=None, *, symbol_id=""):
+def read(db, path="", repo="", start=None, end=None, *, symbol_id="", _provenance=None):
     if bool(path) == bool(symbol_id):
         raise ValueError("Provide exactly one of path or symbol_id")
     symbol = None
@@ -186,6 +186,8 @@ def read(db, path="", repo="", start=None, end=None, *, symbol_id=""):
         snippet.pop()
     if len(snippet[0]) > 32000:
         raise ValueError("First line too long")
+    if _provenance is not None:
+        ref["provenance"] = _provenance(ref["repo"], ref["path"], ref["digest"])
     if symbol:
         ref.update(
             symbol_id=symbol_id, symbol_start=symbol["start"], symbol_end=symbol["end"]
@@ -255,7 +257,7 @@ def verify(db, id):
     return dict(id=id, status="verified")
 
 
-def overview(db):
+def overview(db, *, _provenance=None):
     repos = []
     for root in setting(db, "roots", []):
         modules = Counter()
@@ -270,15 +272,16 @@ def overview(db):
         kinds = db.execute(
             "SELECT kind,count(*) FROM symbols WHERE repo=? GROUP BY kind", (root,)
         )
-        repos.append(
-            dict(
-                repo=root,
-                files=modules.total(),
-                top_directories=dict(modules.most_common(20)),
-                symbols_by_kind=dict(kinds),
-                frequently_referenced=list(map(dict, hubs)),
-            )
+        summary = dict(
+            repo=root,
+            files=modules.total(),
+            top_directories=dict(modules.most_common(20)),
+            symbols_by_kind=dict(kinds),
+            frequently_referenced=list(map(dict, hubs)),
         )
+        if _provenance is not None:
+            summary["provenance"] = _provenance(root)
+        repos.append(summary)
     stats = setting(db, "last_sync")
     if stats and isinstance(db, index.PublishedIndex):
         # Published indexes can predate the current statistics format.
@@ -304,6 +307,7 @@ def grep(
     exclude_glob="",
     source="",
     whole_identifier=False,
+    _provenance=None,
 ):
     """Literal, case-sensitive lookup over indexed text, with stable pagination."""
     if not query or "\n" in query or "\r" in query:
@@ -338,17 +342,20 @@ def grep(
             if len(results) == limit:
                 return dict(matches=results, next_offset=offset + limit)
             left = max(0, pos - 120)
-            results.append(
-                dict(
-                    repo=row["repo"],
-                    path=row["path"],
-                    digest=row["digest"],
-                    line=line_no,
-                    column=pos + 1,
-                    excerpt_start_column=left + 1,
-                    text=line[left : pos + len(query) + 180],
-                )
+            item = dict(
+                repo=row["repo"],
+                path=row["path"],
+                digest=row["digest"],
+                line=line_no,
+                column=pos + 1,
+                excerpt_start_column=left + 1,
+                text=line[left : pos + len(query) + 180],
             )
+            if _provenance is not None:
+                item["provenance"] = _provenance(
+                    row["repo"], row["path"], row["digest"]
+                )
+            results.append(item)
     return dict(matches=results, next_offset=None)
 
 

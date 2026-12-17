@@ -1640,6 +1640,7 @@ def search(
     intent: str = "auto",
     diagnostics: bool = False,
     embeddings: EmbeddingProvider | None = None,
+    _provenance: Callable[..., dict] | None = None,
 ) -> list[dict] | dict:
     """Return ranked symbols from the workspace snapshot and supporting graph edges."""
     if not query.strip():
@@ -1666,6 +1667,9 @@ def search(
         intent=intent,
         trace=trace,
     )
+    if _provenance is not None:
+        for hit in hits:
+            hit["provenance"] = _provenance(hit["repo"], hit["path"])
     if trace is not None:
         for i, hit in enumerate(hits, 1):
             hit["rank"] = i
@@ -2337,6 +2341,7 @@ def context(
     intent: str = "auto",
     diagnostics: bool = False,
     embeddings: EmbeddingProvider | None = None,
+    _provenance: Callable[..., dict] | None = None,
     _source_cost: Callable[[dict], int] | None = None,
     _already_seen: Callable[[dict], bool] | None = None,
 ) -> dict:
@@ -2661,8 +2666,10 @@ def context(
             if hit.get("role") == "http" and not complete:
                 continue
             evidence = _cited_excerpt(hit, file_digest, excerpt)
+            if _provenance is not None:
+                evidence["provenance"] = _provenance(*key, file_digest)
             if "diagnostics" in result:
-                evidence.update(
+                details = dict(
                     symbol_id=hit["id"],
                     rank=hit.get("rank"),
                     lexical_rank=hit.get("lexical_rank"),
@@ -2670,7 +2677,20 @@ def context(
                     truncated=not complete,
                 )
                 if "role" in hit:
-                    evidence["role"] = hit["role"]
+                    details["role"] = hit["role"]
+                # When even the shortest citation would be lost, prefer
+                # its source and provenance to optional retrieval diagnostics.
+                if (
+                    _provenance is not None
+                    and not result["evidence"]
+                    and (first == last or hit.get("role") == "http")
+                    and not _fits(
+                        {**result, "evidence": [{**evidence, **details}]}, allowance
+                    )
+                ):
+                    result.pop("diagnostics")
+                else:
+                    evidence.update(details)
             if _source_cost is not None:
                 evidence["symbol_id"] = hit["id"]
             fits = source_fits if _source_cost is not None else None

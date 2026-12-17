@@ -6,6 +6,17 @@ The extension allowlist in `grephopper/index.py` includes common source language
 
 Each refresh checks the file list, inode, size and nanosecond modification/change times. New or changed candidates are hashed with SHA-256 over raw bytes. Only changed content is reparsed, deleted paths are removed and unchanged symbols retain IDs. GrepHopper relinks changed symbols and names whose definitions appear, disappear or become ambiguous. Unchanged callers of those names are included. Parser upgrades can rebuild the graph. Concurrent edits can require another refresh.
 
+## Local source provenance
+
+Local CLI, MCP and HTTP queries return `provenance` from the same SQLite snapshot as the code. Each refresh samples Git before and after the inventory and checks file stamps again. If it detects a concurrent change, it retries once. A second mismatch aborts the refresh and preserves the previous snapshot. Branch switches or commits can update provenance even when `changed=0`. CLI `--snapshot` retains the stored values. Older databases report `source="unknown"` until refreshed.
+
+For a Git worktree, `branch` and `head` identify the checked-out branch and full base commit. A detached checkout has a null branch. A branch without a first commit has a null head. A plain directory has `source="directory"` and null Git fields. A failed Git observation can return `source="unknown"` with a reason. A null `dirty` value means the state is unavailable.
+
+- `dirty` describes the configured root, including staged changes, deletions and nonignored untracked paths, even outside the index extension list. Changes inside submodules require separate roots. External clean and process filters are disabled during inspection, so the result can differ from a Git client using those filters.
+- `file_state` describes the whole file. For tracked paths GrepHopper compares the indexed bytes with the Git blob at the same path in `head`. The cached blob ID uses Git's object format. The existing `digest` remains the SHA-256 of the raw file. Checkout conversions such as CRLF can produce `modified` even when `dirty` is false. A change staged in Git can leave `dirty` true while the file on disk matches `head`.
+
+Published projects use the existing `project`, `branch` and `sha` fields around the result. They never inherit the state of a local checkout.
+
 ## Static graph
 
 Python uses the standard library AST for declarations, calls and some type references. Other source languages use best-effort declaration patterns, brace ranges and call names. Markdown headings form sections. Files with no recognized declarations get a file-level fallback. This may miss file-level logic, overloads, macros, dynamic dispatch, indirection and framework callbacks. A parseable extension does not imply compiler-level coverage.

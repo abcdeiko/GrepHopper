@@ -10,6 +10,7 @@ from itertools import product
 from pathlib import Path
 
 from grephopper import mcp
+from tests.test_tracking_git import git
 
 
 class Application(unittest.TestCase):
@@ -129,6 +130,54 @@ class Application(unittest.TestCase):
             )
             for name in ["trace", "impact", "research"]:
                 self.assertTrue(value(name, query="refund_subscription"))
+
+    def test_mcp_git_provenance_and_cli_snapshot_after_branch_switch(self):
+        path = self.a / "retry.go"
+        branch = "feature/retry-policy"
+        git(self.a, "init", "-q", "-b", "main")
+        path.write_text("package retry\nconst maxAttempts = 3\n")
+        git(self.a, "add", ".")
+        git(self.a, "commit", "-qm", "base")
+        main = git(self.a, "rev-parse", "HEAD")
+        git(self.a, "switch", "-qc", branch)
+        path.write_text("package retry\nconst maxAttempts = 5\n")
+        git(self.a, "commit", "-qam", "feature")
+        head = git(self.a, "rev-parse", "HEAD")
+        path.write_text("package retry\nconst maxAttempts = 7\n")
+
+        with self.serve() as (_, _, value):
+            roots = value("overview")["repositories"]
+            repo = next(r for r in roots if r["repo"] == str(self.a))
+            base = dict(source="worktree", branch=branch, head=head, dirty=True)
+            self.assertEqual(repo["provenance"], base)
+            query = "maxAttempts"
+            hit = value("search", query=query)[0]
+            match = value("grep", query=query)["matches"][0]
+            excerpt = value("get_context", query=query)["evidence"][0]
+            page = value("read", path=path.name)
+            for item in (hit, match, excerpt, page):
+                self.assertEqual(item["path"], path.name)
+                self.assertEqual(item["provenance"], dict(base, file_state="modified"))
+            for item in (match, excerpt, page):
+                self.assertIn("maxAttempts = 7", item["text"])
+                self.assertEqual(item["digest"], page["digest"])
+
+            git(self.a, "restore", "--", path.name)
+            git(self.a, "switch", "-q", "main")
+            self.assertEqual(self.cli("--snapshot", "read", path.name), page)
+            fresh = value("read", path=path.name)
+            self.assertIn("maxAttempts = 3", fresh["text"])
+            self.assertNotEqual(fresh["digest"], page["digest"])
+            self.assertEqual(
+                fresh["provenance"],
+                dict(
+                    base,
+                    branch="main",
+                    head=main,
+                    dirty=False,
+                    file_state="matches_head",
+                ),
+            )
 
     def fake_codex(self):
         self.env.update(PATH=str(self.root), CODEX_HOME=str(self.root / "isolated"))

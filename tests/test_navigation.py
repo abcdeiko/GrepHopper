@@ -3,7 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from grephopper import api, cli, index
+from grephopper import api, cli, index, workspace
+from tests.test_tracking_git import git
 
 
 class Navigation(unittest.TestCase):
@@ -61,6 +62,43 @@ class Navigation(unittest.TestCase):
         self.assertFalse(
             self.grep("ENABLE_TAGS", exclude_glob="**/*.kt", **scope)["matches"]
         )
+
+    def test_git_context_follows_match_and_symbol_across_pages(self):
+        for root, branch in ((self.a, "main"), (self.b, "feature")):
+            git(root, "init", "-q", "-b", branch)
+        git(self.a, "add", ".")
+        git(self.a, "commit", "-qm", "base")
+        index.sync(self.db, [self.a, self.b], graph="native")
+        git(self.a, "switch", "-qc", "after-index")
+        first = self.grep("CreateLabelBody", limit=1)
+        second = self.grep("CreateLabelBody", limit=1, offset=first["next_offset"])
+        self.assertIsNone(second["next_offset"])
+        for page, root, branch, state in (
+            (first, self.a, "main", "matches_head"),
+            (second, self.b, "feature", "untracked"),
+        ):
+            item = page["matches"][0]
+            info = item["provenance"]
+            self.assertEqual((item["repo"], item["path"]), (root, "main.py"))
+            self.assertEqual((info["branch"], info["file_state"]), (branch, state))
+            symbol = self.db.execute(
+                "SELECT id FROM symbols WHERE repo=? AND name='CreateLabelBody'",
+                (root,),
+            ).fetchone()[0]
+            self.assertEqual(self.read(symbol_id=symbol)["provenance"], info)
+            self.assertEqual(self.read(path="main.py", repo=root)["provenance"], info)
+
+    def test_overview_includes_empty_root_without_file_status(self):
+        empty = Path(self.a).parent / "empty"
+        git(empty.parent, "init", "-q", "-b", "trunk", str(empty))
+        db = workspace.connect(empty.parent / "index.sqlite")
+        self.addCleanup(db.close)
+        workspace.refresh(db, [empty], "native")
+        (root,) = api.invoke(db, "overview", {})["repositories"]
+        self.assertEqual(root["files"], 0)
+        self.assertEqual(root["provenance"]["branch"], "trunk")
+        self.assertIsNone(root["provenance"]["head"])
+        self.assertNotIn("file_state", root["provenance"])
 
     def test_suggest_without_auto_open_or_foreign_paths(self):
         with self.assertRaisesRegex(ValueError, "Ambiguous path"):
