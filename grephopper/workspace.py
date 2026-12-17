@@ -7,7 +7,7 @@ import re
 import sqlite3
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from . import index, knowledge
@@ -50,6 +50,33 @@ def _open(path):
                 save(db, "last_sync", index.sync_stats(db, stats))
             db.execute("DELETE FROM settings WHERE key='graph'")
     return db
+
+
+def build_snapshot(path, root, blobs):
+    """Finish the graph and lexical postings before any read-only opens."""
+    from . import search
+
+    with closing(connect(path)) as db:
+        roots = [str(root)]
+        stats = index.sync(db, roots, graph="native", blobs=blobs)
+        save(db, "roots", roots)
+        save(db, "last_sync", stats)
+        search.prepare_postings(db)
+        db.commit()
+
+
+@contextmanager
+def open_snapshot(path, *, factory=index.PublishedIndex, read_only=True):
+    mode = "ro" if read_only else "rw"
+    if not read_only:
+        factory = sqlite3.Connection
+    with closing(
+        sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, factory=factory)
+    ) as db:
+        db.row_factory = sqlite3.Row
+        if read_only:
+            db.execute("PRAGMA query_only=ON")
+        yield db
 
 
 def canonical(roots):

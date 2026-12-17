@@ -1,0 +1,135 @@
+import hashlib
+import unittest
+
+from tests import test_app
+from tests.test_tracking_git import git
+
+
+def policy(n):
+    return f"package retry\nconst maxAttempts = {n}\n// maxAttempts is {n}\n"
+
+
+class RevisionApplication(unittest.TestCase):
+    serve = test_app.Application.serve
+    cli = test_app.Application.cli
+
+    def setUp(self):
+        test_app.Application.setUp(self)
+        self.repo = str(self.a)
+        for root, n in ((self.a, 3), (self.b, 11)):
+            git(root, "init", "-qb", "main")
+            (root / "retry.go").write_text(policy(n))
+            git(root, "add", "retry.go")
+            git(root, "commit", "-qm", "base")
+        self.main = git(self.a, "rev-parse", "main")
+        git(self.a, "tag", "v1")
+        git(self.a, "switch", "-qc", "feature/retry-policy")
+        self.path = self.a / "retry.go"
+        self.path.write_text(policy(5))
+        git(self.a, "commit", "-qam", "feature")
+        self.head = git(self.a, "rev-parse", "HEAD")
+        self.path.write_text(policy(7))
+        (self.a / "retry_test.go").write_text("package retry\n// localOnlyTest\n")
+
+    def state(self):
+        return (
+            git(self.a, "symbolic-ref", "HEAD"),
+            git(self.a, "show-ref"),
+            git(self.a, "ls-files", "-s"),
+            self.path.read_bytes(),
+            (self.a / "retry_test.go").read_bytes(),
+        )
+
+    def test_revision_and_worktree_matrix(self):
+        before = self.state()
+        with self.serve("--allow-revisions") as (_, call, value):
+            for ref, sha, n in (
+                ("main", self.main, 3),
+                ("HEAD", self.head, 5),
+                ("v1", self.main, 3),
+                (self.head, self.head, 5),
+                (None, self.head, 7),
+            ):
+                with self.subTest(revision=ref):
+
+                    def query(tool, **args):
+                        if ref is None:
+                            return value(tool, repo=self.repo, **args)
+                        reply = value(tool, repo=self.repo, revision=ref, **args)
+                        self.assertEqual(reply["repo"], self.repo)
+                        self.assertEqual((reply["revision"], reply["sha"]), (ref, sha))
+                        return reply["result"]
+
+                    grep = query("grep", query="maxAttempts")["matches"][0]
+                    read = query("read", path=grep["path"])
+                    hit = query("search", query="maxAttempts")[0]
+                    symbol = query("read", symbol_id=hit["id"])
+                    source = query("get_context", query="maxAttempts")["evidence"][0]
+                    self.assertEqual(read["text"], policy(n).rstrip())
+                    digest = hashlib.sha256(policy(n).encode()).hexdigest()
+                    for item in (grep, read, symbol, source):
+                        self.assertIn(f"const maxAttempts = {n}", item["text"])
+                        self.assertEqual(item["digest"], digest)
+                    for item in (grep, read, hit, source):
+                        if ref is None:
+                            origin = item["provenance"]
+                            self.assertEqual(origin["head"], self.head)
+                            self.assertTrue(origin["dirty"])
+                            self.assertEqual(origin["file_state"], "modified")
+                        else:
+                            self.assertNotIn("provenance", item)
+
+            args = dict(repo=self.repo, revision="main")
+            empty = value("grep", query="localOnlyTest", **args)
+            self.assertEqual(empty["sha"], self.main)
+            self.assertEqual(empty["result"]["matches"], [])
+            missing = call("read", path="retry_test.go", **args)
+            self.assertTrue(missing["result"]["isError"])
+            for tool, params in (
+                ("read", {"path": "retry.go"}),
+                ("grep", {"query": "maxAttempts"}),
+            ):
+                error = call(tool, repo=self.repo, revision="missing", **params)
+                self.assertTrue(error["result"]["isError"])
+                self.assertNotIn("maxAttempts = 7", str(error))
+        self.assertEqual(self.state(), before)
+
+    def test_sha_keeps_symbol_and_pages_pinned_after_branch_moves(self):
+        args = ("read", "retry.go", "--repo", self.repo)
+        saved = self.cli(*args)
+        with (
+            self.serve("--allow-revisions") as (_, _, value),
+            self.serve("--allow-revisions") as (_, _, other),
+        ):
+            branch = dict(repo=self.repo, revision="main")
+            first = value("grep", query="maxAttempts", limit=1, **branch)
+            search = value("search", query="maxAttempts", diagnostics=True, **branch)
+            read = value("read", path="retry.go", end=2, **branch)["result"]
+            git(self.a, "branch", "-f", "main", self.head)
+            moved = value("read", path="retry.go", **branch)
+            self.assertEqual(moved["sha"], self.head)
+            self.assertEqual(moved["result"]["text"], policy(5).rstrip())
+            sibling = other("read", path="retry.go", repo=str(self.b), revision="main")
+            self.assertEqual(sibling["result"]["text"], policy(11).rstrip())
+            pinned = dict(repo=first["repo"], revision=first["sha"])
+            page = value(
+                "grep",
+                query="maxAttempts",
+                offset=first["result"]["next_offset"],
+                **pinned,
+            )
+            tail = other("read", path="retry.go", start=read["next_start"], **pinned)
+            hit = search["result"]["hits"][0]
+            symbol = value(
+                "read", symbol_id=hit["id"], repo=search["repo"], revision=search["sha"]
+            )
+            for reply in (page, tail, symbol):
+                self.assertEqual(reply["sha"], self.main)
+            (match,) = page["result"]["matches"]
+            self.assertEqual(match["line"], 3)
+            self.assertEqual(match["text"], "// maxAttempts is 3")
+            self.assertEqual(tail["result"]["text"], match["text"])
+            self.assertIn("const maxAttempts = 3", symbol["result"]["text"])
+            for item in (match, tail["result"], symbol["result"]):
+                self.assertEqual(item["digest"], read["digest"])
+        self.assertEqual(self.cli("--snapshot", *args), saved)

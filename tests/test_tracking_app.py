@@ -141,7 +141,13 @@ class TrackingApp(unittest.TestCase):
             published.append((branch, sha, count))
         (self.peer / path).write_text(source.format(7))
         self.cli("track", "add", "backend", self.peer)
-        _, call, value = self.serve("--project", "backend")
+        tools, call, value = self.serve("--project", "backend")
+        for tool in ("grep", "read", "search", "get_context"):
+            self.assertNotIn("revision", tools[tool]["properties"])
+            self.assertIn("branch", tools[tool]["properties"])
+        self.assertEqual(
+            call("read", path=path, revision="main")["error"]["code"], -32602
+        )
         for tool, args in (
             ("grep", dict(query="maxAttempts")),
             ("read", dict(path=path, start=2)),
@@ -304,6 +310,8 @@ class TrackingApp(unittest.TestCase):
             ("--project", "backend", "index"),
             ("--project", "backend", "serve", "--allow-memory"),
             ("--project", "backend", "serve", "--allow-synthesis"),
+            ("--project", "backend", "serve", "--allow-revisions"),
+            ("--project", "backend", "search", METHOD, "--revision", "HEAD"),
             ("--project", "backend", "--branch", FEATURE, "serve"),
         ):
             with self.subTest(args=args):

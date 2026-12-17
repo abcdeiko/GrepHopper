@@ -3,7 +3,16 @@
 import inspect
 from functools import cache, partial
 
-from . import features, flows, knowledge, memory, provenance, research, search
+from . import (
+    features,
+    flows,
+    knowledge,
+    memory,
+    provenance,
+    research,
+    revisions,
+    search,
+)
 from . import workspace as ws
 from .index import PublishedIndex
 
@@ -72,7 +81,8 @@ REF = obj(
 SOURCES = dict(type="array", items=REF, minItems=1, maxItems=30)
 WRITES = frozenset({"remember", "save_research"})
 RESEARCH_TOOLS = frozenset({"research", "save_research"})
-PROVENANCE_TOOLS = frozenset({"overview", "grep", "read", "search", "get_context"})
+REVISION_TOOLS = frozenset({"grep", "read", "search", "get_context"})
+PROVENANCE_TOOLS = REVISION_TOOLS | {"overview"}
 
 # A separate, closed set. Adding a local tool must never expose it to a
 # tracked-project server (in particular, review reads from the filesystem).
@@ -223,7 +233,7 @@ TOOLS = {
 }
 
 
-def schema(name, synthesis=False, *, projects=None):
+def schema(name, synthesis=False, *, projects=None, allow_revisions=False):
     if projects is not None:
         return _project_schema(name, projects)
     fn, desc, props = TOOLS[name]
@@ -239,6 +249,16 @@ def schema(name, synthesis=False, *, projects=None):
         props.pop("synthesize", None)
     params = inspect.signature(fn).parameters
     required = [k for k in props if params[k].default is inspect.Parameter.empty]
+    if allow_revisions and name in REVISION_TOOLS:
+        props["revision"] = string(
+            "One local HEAD, exact branch, tag or full commit SHA. Choose one repo. "
+            "Pass the returned sha as revision for subsequent reads and pages.",
+            256,
+        )
+        desc += (
+            " With revision, returns {repo, revision, sha, result} from committed "
+            "files only (native graph, no models or notes). Omit for local changes."
+        )
     inputs = obj(props, required)
     if name == "read":
         inputs["oneOf"] = [{"required": ["path"]}, {"required": ["symbol_id"]}]
@@ -351,6 +371,23 @@ def validate(value, schema, field="value"):
         raise ValueError("Invalid string length")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError("Expected one of " + str(schema["enum"]))
+
+
+def invoke_revision(cache, roots, name, args):
+    """Dispatch only the explicit, read-only subset to a pinned Git snapshot."""
+    if name not in REVISION_TOOLS or "revision" not in args:
+        raise ValueError("Expected a revision query")
+    validate(args, schema(name, allow_revisions=True)["inputSchema"])
+    args = args.copy()
+    revision = args.pop("revision")
+    root = revisions.select_root(
+        roots, repo=args.get("repo", ""), repos=args.get("repos")
+    )
+    with cache.snapshot(root, revision) as (db, sha):
+        meta = dict(repo=root, revision=revision, sha=sha)
+        if name == "get_context":
+            args["_envelope"] = meta
+        return dict(meta, result=TOOLS[name][0](db, **args))
 
 
 def invoke(db, name, args, synthesis=False, *, research_model=None):

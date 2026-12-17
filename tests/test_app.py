@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -130,6 +131,66 @@ class Application(unittest.TestCase):
             )
             for name in ["trace", "impact", "research"]:
                 self.assertTrue(value(name, query="refund_subscription"))
+
+    def test_revision_cli_and_saved_roots_are_independent_of_refresh(self):
+        git(self.a, "init", "-qb", "main")
+        git(self.a, "add", ".")
+        git(self.a, "commit", "-qm", "base")
+        sha = git(self.a, "rev-parse", "HEAD")
+        self.file.write_text("def restore_purchase(): return 7\n")
+        path = str(self.root / "private.sqlite3")
+        args = ("read", "store.py", "--repo", str(self.a))
+        first = self.cli("--db", path, *args, "--revision", "main")
+        self.assertEqual(first["sha"], sha)
+        self.assertIn("return True", first["result"]["text"])
+        self.assertFalse(Path(path).exists())
+        # A historical query should also work with just a legacy roots table.
+        old = self.root / "old.sqlite3"
+        db = sqlite3.connect(old)
+        try:
+            db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
+            db.execute(
+                "INSERT INTO settings VALUES ('roots', ?)", (json.dumps([str(self.a)]),)
+            )
+            db.commit()
+        finally:
+            db.close()
+        original = old.read_bytes()
+        self.cli("--db", str(old), *args, "--revision", "main", ok=False)
+        multi = self.cmd
+        self.cmd = self.cmd[:3]
+        self.assertEqual(self.cli("--db", str(old), *args, "--revision", "main"), first)
+        self.assertEqual(old.read_bytes(), original)
+        self.cmd = multi
+        self.cli("--db", path, "index")
+        self.cmd = self.cmd[:3] + ["--db", path]
+        self.file.write_text("def restore_purchase(): return 9\n")
+        saved = self.cli("--snapshot", *args)
+        self.assertIn("return 7", saved["text"])
+        self.assertEqual(self.cli(*args, "--revision", "main"), first)
+        self.assertEqual(self.cli("--snapshot", *args), saved)
+        self.cli("--snapshot", *args, "--revision", "main", ok=False)
+        self.cli(*args, "--revision", "missing", ok=False)
+        self.cli(*args, "--revision", "", ok=False)
+        self.cli("read", "store.py", "--revision", sha, ok=False)
+        self.cli(
+            "grep", "restore", "--revision", sha, "--repo", str(self.root), ok=False
+        )
+        self.assertEqual(self.cli("--snapshot", *args), saved)
+        with self.serve("--allow-revisions") as (_, call, value):
+            scope = dict(query="restore", revision=sha, repos=[str(self.a)])
+            reply = value("grep", **scope)
+            self.assertEqual(reply["repo"], str(self.a))
+            self.assertEqual(reply["sha"], sha)
+            self.assertTrue(
+                call("grep", **scope, repo=str(self.a))["result"]["isError"]
+            )
+            scope["repos"].append(str(self.b))
+            self.assertTrue(call("grep", **scope)["result"]["isError"])
+            self.assertEqual(self.cli("--snapshot", *args), saved)
+            self.assertIn(
+                "return 9", value("read", repo=str(self.a), path="store.py")["text"]
+            )
 
     def test_mcp_git_provenance_and_cli_snapshot_after_branch_switch(self):
         path = self.a / "retry.go"

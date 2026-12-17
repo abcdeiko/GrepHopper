@@ -134,19 +134,6 @@ def _path(uid, sha):
 
 
 @contextmanager
-def _open(path, *, read_only=True):
-    mode = "ro" if read_only else "rw"
-    factory = index.PublishedIndex if read_only else sqlite3.Connection
-    with closing(
-        sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, factory=factory)
-    ) as db:
-        db.row_factory = sqlite3.Row
-        if read_only:
-            db.execute("PRAGMA query_only=ON")
-        yield db
-
-
-@contextmanager
 def snapshot(project, branch=None, *, expected_id=None):
     """Resolve and pin a single publication for the lifetime of a tool call."""
     with _lock("readers", shared=True):
@@ -178,7 +165,7 @@ def snapshot(project, branch=None, *, expected_id=None):
                 error=row["error"] or p["error"],
                 last_success=p["last_success"],
             )
-        with _open(_path(p["id"], sha)) as src:
+        with ws.open_snapshot(_path(p["id"], sha), factory=index.PublishedIndex) as src:
             yield src, meta
 
 
@@ -235,16 +222,12 @@ def _build(uid, sha, seed):
     stage.mkdir(mode=0o700, parents=True)
     path = stage / target.name
     if seed is not None:
-        with _open(_path(uid, seed)) as source, closing(sqlite3.connect(path)) as copy:
+        with (
+            ws.open_snapshot(_path(uid, seed)) as source,
+            closing(sqlite3.connect(path)) as copy,
+        ):
             source.backup(copy)
-    with closing(ws.connect(path)) as db:
-        roots = [str(root)]
-        blobs = tracking_git.blobs(root / "git", sha)
-        stats = index.sync(db, roots, graph="native", blobs=blobs)
-        ws.save(db, "roots", roots)
-        ws.save(db, "last_sync", stats)
-        search.prepare_postings(db)
-        db.commit()
+    ws.build_snapshot(path, root, tracking_git.blobs(root / "git", sha))
     stage.rename(target.parent)
 
 
@@ -417,7 +400,7 @@ def _warm(db, uid, sha, progress):
                 and progress.get("pending") == 0
             ):
                 return False
-            with _open(_path(uid, sha), read_only=False) as src:
+            with ws.open_snapshot(_path(uid, sha), read_only=False) as src:
                 coverage = search.prewarm(src, limit=_BATCH)
             pending = coverage["pending"]
             if pending and not coverage["new"]:

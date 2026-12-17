@@ -8,9 +8,12 @@ from socketserver import UnixStreamServer
 from . import api
 
 
-def serve(path, call):
+def serve(path, call, *, allow_revisions=False):
     socket = Path(path).expanduser().absolute()
-    names = set(api.TOOLS) - api.WRITES
+    tools = {
+        name: api.schema(name, allow_revisions=allow_revisions)
+        for name in sorted(set(api.TOOLS) - api.WRITES)
+    }
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
@@ -29,18 +32,18 @@ def serve(path, call):
         def do_GET(self):
             if self.path != "/v1/tools":
                 return self.reply(404, {"error": "Unknown route"})
-            self.reply(200, [api.schema(n) for n in sorted(names)])
+            self.reply(200, list(tools.values()))
 
         def do_POST(self):
             name = self.path.removeprefix("/v1/")
-            if self.path != "/v1/" + name or name not in names:
+            if self.path != "/v1/" + name or name not in tools:
                 return self.reply(404, {"error": "Unknown route"})
             try:
                 length = int(self.headers.get("Content-Length", "-1"))
                 if not 0 <= length <= 65536:
                     raise ValueError("Expected Content-Length up to 65536")
                 args = json.loads(self.rfile.read(length))
-                api.validate(args, api.schema(name)["inputSchema"])
+                api.validate(args, tools[name]["inputSchema"])
                 data = call(name, args)
             except (ValueError, TypeError, RecursionError) as exc:
                 return self.reply(400, {"error": str(exc)})

@@ -1,4 +1,4 @@
-"""Read remote heads and raw Git blobs without checking out or running project code."""
+"""Read Git refs and raw blobs without checking out or running project code."""
 
 import os
 import re
@@ -39,6 +39,9 @@ def _process(cwd, *args, protocol=""):
         GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15",
         GIT_ALLOW_PROTOCOL=protocol,
     )
+    if not protocol:
+        # Object inspection must stay offline even in a partial clone.
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
     command = [
         "git",
         "--no-replace-objects",
@@ -230,18 +233,31 @@ def _read_blob(child, oid, size):
         if not chunk:
             raise GitError("Incomplete Git blob")
         data.extend(chunk)
+        if not header.startswith(data[: len(header)]):
+            # A missing object has a shorter response, with no body to read.
+            raise GitError("Git blob unavailable in this repository")
         remaining -= len(chunk)
-    if not data.startswith(header) or not data.endswith(b"\n"):
+    if not data.endswith(b"\n"):
         raise GitError("Invalid Git blob")
     return bytes(data[len(header) : -1])
 
 
 def blobs(bare: Path, sha: str):
     """Yield (path, blob ID, read) with lazy reads valid during this iteration."""
+    return _blobs(bare, sha, full_tree=True)
+
+
+def local_blobs(root: Path, sha: str):
+    """Read only the configured worktree subtree, with paths relative to root."""
+    return _blobs(root, sha, full_tree=False)
+
+
+def _blobs(root: Path, sha: str, *, full_tree: bool):
     if not _OID.fullmatch(sha):
         raise ValueError("Expected full Git commit ID")
-    tree = _git(bare, "ls-tree", "-rzl", "--full-tree", sha)
-    with _process(bare, "cat-file", "--batch") as child:
+    args = ("--full-tree", sha) if full_tree else (sha, "--", ".")
+    tree = _git(root, "ls-tree", "-rzl", *args)
+    with _process(root, "cat-file", "--batch") as child:
         for record in tree.split(b"\0"):
             if not record:
                 continue
@@ -254,9 +270,10 @@ def blobs(bare: Path, sha: str):
             except UnicodeDecodeError:
                 continue
             path = Path(rel)
-            if (
-                path.as_posix() == rel
-                and index.eligible(path)
-                and 0 < int(size) <= index.MAX_BYTES
-            ):
+            if path.as_posix() != rel or not index.eligible(path):
+                continue
+            # ls-tree -l can succeed with size "BAD" for an absent object.
+            if not size.isdecimal():
+                raise GitError("Git blob unavailable in this repository")
+            if 0 < int(size) <= index.MAX_BYTES:
                 yield rel, oid, partial(_read_blob, child, oid, int(size))

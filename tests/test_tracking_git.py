@@ -141,6 +141,62 @@ class TrackingGitTests(unittest.TestCase):
             remote.fetch(self.store, url)
         self.assertEqual(git(self.store, "for-each-ref", "--format=%(objectname)"), new)
 
+    def test_local_blobs_are_relative_to_root_and_pinned_to_the_commit(self):
+        root = self.dev / "selected [1]"
+        root.mkdir()
+        path = root / "script.py"
+        body = b"print('selected')\r\n"
+        path.write_bytes(body)
+        path.chmod(0o755)
+        (self.dev / "script.py").write_text("outside\n")
+        (root / "link.py").symlink_to("../script.py")
+        (root / "credentials.py").write_text("ignored\n")
+        (root / "empty.py").touch()
+        (root / "big.py").write_bytes(b"x" * (index.MAX_BYTES + 1))
+        (root / ".gitattributes").write_text("script.py -text\n")
+        git(self.dev, "add", "-f", ".")
+        git(self.dev, "commit", "-qm", "base")
+        base = git(self.dev, "rev-parse", "HEAD")
+        git(root, "update-index", "--add", "--cacheinfo", f"160000,{base},gitlink.py")
+        git(self.dev, "commit", "-qm", "selected")
+        sha = git(self.dev, "rev-parse", "HEAD")
+        blob = git(root, "rev-parse", "HEAD:./script.py")
+        other = git(root, "rev-parse", "HEAD:script.py")
+        path.write_text("changed\n")
+        git(self.dev, "commit", "-qam", "moved")
+        git(self.dev, "replace", blob, other)
+        with patch.dict(os.environ, GIT_DIR=str(self.server)):
+            found = [
+                (rel, oid, read()) for rel, oid, read in remote.local_blobs(root, sha)
+            ]
+        self.assertEqual(found, [("script.py", blob, body)])
+        with patch.object(remote, "_read_blob", side_effect=AssertionError):
+            self.assertEqual(len(list(remote.local_blobs(root, sha))), 1)
+        with self.assertRaises(ValueError):
+            list(remote.local_blobs(root, "--help"))
+
+    def test_local_missing_object_fails_offline_with_safe_diagnostic(self):
+        (self.dev / "script.py").write_text("print(1)\n")
+        git(self.dev, "add", "script.py")
+        git(self.dev, "commit", "-qm", "base")
+        sha = git(self.dev, "rev-parse", "HEAD")
+        oid = git(self.dev, "rev-parse", "HEAD:script.py")
+        obj = self.dev / ".git" / "objects" / oid[:2] / oid[2:]
+        obj.rename(self.dev / "moved")
+        with (
+            patch.dict(os.environ, GIT_ALLOW_PROTOCOL="file", GIT_NO_LAZY_FETCH="0"),
+            patch.object(subprocess, "Popen", wraps=subprocess.Popen) as start,
+            self.assertRaisesRegex(remote.GitError, "unavailable|ls-tree"),
+        ):
+            list(remote.local_blobs(self.dev, sha))
+        for call in start.call_args_list:
+            env = call.kwargs["env"]
+            self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "")
+            self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
+        with remote._process(self.dev, "cat-file", "--batch") as child:
+            with self.assertRaisesRegex(remote.GitError, "unavailable"):
+                remote._read_blob(child, oid, 9)
+
     def test_case_distinct_names_and_incomplete_lists(self):
         a, b = "a" * 40, "b" * 40
         raw = f"{a}\trefs/heads/A\n{b}\trefs/heads/a\n".encode()

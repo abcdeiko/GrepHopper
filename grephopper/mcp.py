@@ -12,7 +12,9 @@ def error(uid, code, message):
     return dict(jsonrpc="2.0", id=uid, error=dict(code=code, message=message))
 
 
-def dispatch(req, call, write=False, synthesis=False, *, projects=None):
+def dispatch(
+    req, call, write=False, synthesis=False, *, projects=None, allow_revisions=False
+):
     if (
         not isinstance(req, dict)
         or req.get("jsonrpc") != "2.0"
@@ -33,6 +35,12 @@ def dispatch(req, call, write=False, synthesis=False, *, projects=None):
         if projects is not None
         else [k for k in api.TOOLS if write or k not in api.WRITES]
     )
+
+    def schema(name):
+        return api.schema(
+            name, synthesis, projects=projects, allow_revisions=allow_revisions
+        )
+
     if method == "initialize":
         version = params.get("protocolVersion")
         result = dict(
@@ -50,20 +58,23 @@ def dispatch(req, call, write=False, synthesis=False, *, projects=None):
                 "Static relationships are candidates."
             ),
         )
+        if allow_revisions and projects is None:
+            result["instructions"] += (
+                " For committed code, pass revision to grep, search, get_context or read. "
+                "Use the returned sha as revision and the same repo for reads and subsequent "
+                "pages, even by symbol_id. Omitting revision selects the working copy."
+            )
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = dict(
-            tools=[api.schema(n, synthesis, projects=projects) for n in allowed]
-        )
+        result = dict(tools=[schema(n) for n in allowed])
     elif method == "tools/call":
         name = params.get("name")
         if name not in allowed:
             return error(uid, -32602, "Unknown or disabled tool")
         args = params.get("arguments", {})
         try:
-            spec = api.schema(name, synthesis, projects=projects)
-            api.validate(args, spec["inputSchema"])
+            api.validate(args, schema(name)["inputSchema"])
         except ValueError as exc:
             return error(uid, -32602, str(exc))
         try:
@@ -86,11 +97,18 @@ def dispatch(req, call, write=False, synthesis=False, *, projects=None):
     return dict(jsonrpc="2.0", id=uid, result=result)
 
 
-def serve(call, write=False, synthesis=False, *, projects=None):
+def serve(call, write=False, synthesis=False, *, projects=None, allow_revisions=False):
     for line in sys.stdin.buffer:
         try:
             req = json.loads(line)
-            response = dispatch(req, call, write, synthesis, projects=projects)
+            response = dispatch(
+                req,
+                call,
+                write,
+                synthesis,
+                projects=projects,
+                allow_revisions=allow_revisions,
+            )
         except (ValueError, RecursionError):
             response = error(None, -32700, "Parse error")
         except Exception as exc:

@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .http_matches import http_matches
-from .index import PublishedIndex
+from .index import PublishedIndex, RevisionIndex
 from .lines import physical_lines
 from .russian import translations, vocabulary
 from .scope import make_scope, named_roots, source_type, sql_scope
@@ -350,7 +350,10 @@ def _content_query(query, hints):
     return query
 
 
-def _prepared_query(query):
+def _prepared_query(query, *, db=None):
+    if isinstance(db, RevisionIndex):
+        return _query_terms(query), ""
+
     from .translation import expand
 
     translated = expand(query, os.environ.get("GREPHOPPER_TRANSLATE_DIR"))
@@ -814,7 +817,11 @@ def configured_embeddings() -> EmbeddingProvider | None:
     )
 
 
-def _query_embeddings(db):
+def _query_embeddings(db, embeddings=None):
+    if isinstance(db, RevisionIndex):
+        return None
+    if embeddings:
+        return embeddings
     if not isinstance(db, PublishedIndex):
         return configured_embeddings()
     # Branch queries only use the local model and already published vectors.
@@ -1016,7 +1023,7 @@ def _vector_scores(db, provider, query, lexical, repos, pool, translated=""):
 
 
 def _notes(db, terms, repos):
-    if not terms:
+    if not terms or isinstance(db, RevisionIndex):
         return []
     tables = db.execute(
         "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('notes', 'note_sources')"
@@ -1576,6 +1583,7 @@ def _rank(
     if (
         records
         and rerank_dir
+        and not isinstance(db, RevisionIndex)
         and not any("exact identifier" in scored[s][1] for s in records)
     ):
         from .vectors import local_reranker
@@ -1651,7 +1659,7 @@ def search(
         db, query, repo, repos, language, path_glob, exclude_glob, source, intent
     )
     content = _content_query(query, hints)
-    terms, translated = _prepared_query(content)
+    terms, translated = _prepared_query(content, db=db)
     trace = dict(intent=intent, preferred_repos=hints) if diagnostics else None
     hits = _retrieve(
         db,
@@ -1659,7 +1667,7 @@ def search(
         terms,
         limit,
         repos,
-        embeddings or _query_embeddings(db),
+        _query_embeddings(db, embeddings),
         _notes(db, terms, repos),
         translated,
         hints=hints,
@@ -1728,9 +1736,16 @@ def _tokens(result: dict) -> int:
     return (len(serialized.encode("utf-8")) + 2) // 3
 
 
-def _fits(result: dict, budget: int) -> bool:
+def _estimate(result: dict, budget: int, envelope: dict | None) -> int:
     # Reserve enough digits to serialize the final estimate at this budget.
-    return _tokens({**result, "estimated_tokens": budget}) <= budget
+    response = {**result, "estimated_tokens": budget}
+    if envelope is not None:
+        response = dict(envelope, result=response)
+    return _tokens(response)
+
+
+def _fits(result: dict, budget: int, envelope: dict | None = None) -> bool:
+    return _estimate(result, budget, envelope) <= budget
 
 
 def _uncovered(start, end, used):
@@ -1871,9 +1886,9 @@ def _source_excerpt(
     return list(enumerate(lines[first - 1 : first - 1 + length], start=first))
 
 
-def _fit_excerpt(result, evidence, budget, terms, source_fits=None):
+def _fit_excerpt(result, evidence, budget, terms, source_fits=None, *, envelope=None):
     def fits():
-        return _fits(result, budget) and (
+        return _fits(result, budget, envelope) and (
             source_fits is None or source_fits(result["evidence"][-1])
         )
 
@@ -2344,6 +2359,7 @@ def context(
     _provenance: Callable[..., dict] | None = None,
     _source_cost: Callable[[dict], int] | None = None,
     _already_seen: Callable[[dict], bool] | None = None,
+    _envelope: dict | None = None,
 ) -> dict:
     """Return exact indexed excerpts and current verified notes within a token estimate."""
     if not query.strip():
@@ -2356,7 +2372,7 @@ def context(
         db, query, repo, repos, language, path_glob, exclude_glob, source, intent
     )
     content = _content_query(query, hints)
-    terms, translated = _prepared_query(content)
+    terms, translated = _prepared_query(content, db=db)
     notes = _notes(db, terms, repos)
     result = {
         "query": query[:2000],
@@ -2368,14 +2384,18 @@ def context(
         "limitations": [],
     }
     # Keep a structured bounded response even for tiny budgets.
-    if not _fits(result, budget):
+    if not _fits(result, budget, _envelope):
         compact = {"estimated_tokens": 0}
-        if not _fits(compact, budget):
+        compact["estimated_tokens"] = _estimate(compact, budget, _envelope)
+        if compact["estimated_tokens"] > budget:
+            if _envelope is not None:
+                raise ValueError("Increase budget to include the Git revision metadata")
             raise ValueError("Context budget is too small to encode a response")
-        compact["estimated_tokens"] = _tokens({**compact, "estimated_tokens": budget})
         return compact
 
-    if translated and _fits({**result, "query_translation": translated}, budget):
+    if translated and _fits(
+        {**result, "query_translation": translated}, budget, _envelope
+    ):
         result["query_translation"] = translated
     mentioned = (
         _mentioned_identifiers(query)
@@ -2406,7 +2426,7 @@ def context(
         terms,
         32,
         repos,
-        embeddings or _query_embeddings(db),
+        _query_embeddings(db, embeddings),
         notes,
         translated,
         hints=hints,
@@ -2423,7 +2443,7 @@ def context(
             for pair in notes
             if all(ref["repo"] in hints for ref in pair[1]["sources"])
         ]
-    if trace is not None and _fits({**result, "diagnostics": trace}, budget):
+    if trace is not None and _fits({**result, "diagnostics": trace}, budget, _envelope):
         result["diagnostics"] = trace
     if "diagnostics" in result:
         for rank, hit in enumerate(ranked, 1):
@@ -2463,7 +2483,7 @@ def context(
     # can displace the very declaration or HTTP pair that makes it unnecessary.
     reserve = [" " * 120]
     needs_caveat = intent == "compare" or not ranked or not _exact_match(ranked[0])
-    if needs_caveat and _fits({**result, "limitations": reserve}, budget):
+    if needs_caveat and _fits({**result, "limitations": reserve}, budget, _envelope):
         result["limitations"] = reserve
     reserved = (
         _reserve_named_sources(db, ranked, budget, _source_cost)
@@ -2527,7 +2547,7 @@ def context(
         def acceptable(pieces):
             return (
                 sum(map(_source_cost, pieces)) <= budget
-                and _fits({**result, "evidence": pieces}, budget)
+                and _fits({**result, "evidence": pieces}, budget, _envelope)
                 and not (_already_seen and any(map(_already_seen, pieces)))
             )
 
@@ -2668,6 +2688,9 @@ def context(
             evidence = _cited_excerpt(hit, file_digest, excerpt)
             if _provenance is not None:
                 evidence["provenance"] = _provenance(*key, file_digest)
+            shortest = not result["evidence"] and (
+                first == last or hit.get("role") == "http"
+            )
             if "diagnostics" in result:
                 details = dict(
                     symbol_id=hit["id"],
@@ -2681,24 +2704,33 @@ def context(
                 # When even the shortest citation would be lost, prefer
                 # its source and provenance to optional retrieval diagnostics.
                 if (
-                    _provenance is not None
-                    and not result["evidence"]
-                    and (first == last or hit.get("role") == "http")
+                    (_provenance is not None or _envelope is not None)
+                    and shortest
                     and not _fits(
-                        {**result, "evidence": [{**evidence, **details}]}, allowance
+                        {**result, "evidence": [{**evidence, **details}]},
+                        allowance,
+                        _envelope,
                     )
                 ):
                     result.pop("diagnostics")
                 else:
                     evidence.update(details)
+            if _envelope is not None and shortest:
+                # With a long ref, release the placeholder before giving up
+                # on the only citation. The actual caveat is fitted below.
+                result["limitations"] = []
             if _source_cost is not None:
                 evidence["symbol_id"] = hit["id"]
             fits = source_fits if _source_cost is not None else None
             if hit.get("role") == "http" and not _fits(
-                {**result, "evidence": [*result["evidence"], evidence]}, allowance
+                {**result, "evidence": [*result["evidence"], evidence]},
+                allowance,
+                _envelope,
             ):
                 continue
-            if _fit_excerpt(result, evidence, allowance, terms, fits):
+            if _fit_excerpt(
+                result, evidence, allowance, terms, fits, envelope=_envelope
+            ):
                 ranges[key].append((first, last))
                 included = result["evidence"][-1]
                 if _source_cost is not None:
@@ -2715,7 +2747,7 @@ def context(
                 if len(note["body"]) > 1200:
                     shortened["truncated"] = True
                 result["notes"].append(shortened)
-                if not _fits(result, allowance):
+                if not _fits(result, allowance, _envelope):
                     result["notes"].pop()
                 else:
                     break
@@ -2739,11 +2771,11 @@ def context(
         result["limitations"] = [
             "No match in the named repository. Showing other repositories."
         ]
-    if not _fits(result, budget):
+    if not _fits(result, budget, _envelope):
         result["limitations"] = ["Verify that these excerpts cover the query."]
-    if not _fits(result, budget):
+    if not _fits(result, budget, _envelope):
         result["limitations"].clear()
-    result["estimated_tokens"] = _tokens({**result, "estimated_tokens": budget})
+    result["estimated_tokens"] = _estimate(result, budget, _envelope)
     if _source_cost is not None:
         # Research synthesis uses the ranked IDs for its static graph walk.
         result["_ranked"] = ranked

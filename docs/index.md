@@ -1,6 +1,6 @@
 # Index coverage and freshness
 
-GrepHopper needs Git on PATH. It reads the current working tree, including uncommitted edits and untracked files visible to Git. It does not check out revisions or run project builds. Separate worktree roots use distinct identities. For a plain directory, a disposable Git directory applies nested ignore rules. Tracked files remain visible under Git's normal ignore semantics.
+GrepHopper needs Git on PATH. By default it reads the current working tree, including uncommitted edits and untracked files visible to Git. It does not check out revisions or run project builds. Separate worktree roots use distinct identities. For a plain directory, a disposable Git directory applies nested ignore rules. Tracked files remain visible under Git's normal ignore semantics.
 
 The extension allowlist in `grephopper/index.py` includes common source languages, Markdown, plain text, YAML and TOML. The scanner skips hidden paths, common vendor and generated directories, selected sensitive filenames, symlinks, binary or invalid UTF-8 data, empty files and files over 1 MiB. Submodules should be supplied separately. The skip counter covers candidates rejected during file inspection, excluding earlier path filters. Name filters cannot reliably detect credentials embedded in otherwise ordinary code. Only index trusted trees suitable for storage in the local SQLite cache.
 
@@ -8,7 +8,7 @@ Each refresh checks the file list, inode, size and nanosecond modification/chang
 
 ## Local source provenance
 
-Local CLI, MCP and HTTP queries return `provenance` from the same SQLite snapshot as the code. Each refresh samples Git before and after the inventory and checks file stamps again. If it detects a concurrent change, it retries once. A second mismatch aborts the refresh and preserves the previous snapshot. Branch switches or commits can update provenance even when `changed=0`. CLI `--snapshot` retains the stored values. Older databases report `source="unknown"` until refreshed.
+Working tree queries in CLI, MCP and HTTP return `provenance` from the same SQLite snapshot as the code. Each refresh samples Git before and after the inventory and checks file stamps again. If it detects a concurrent change, it retries once. A second mismatch aborts the refresh and preserves the previous snapshot. Branch switches or commits can update provenance even when `changed=0`. CLI `--snapshot` retains the stored values. Older databases report `source="unknown"` until refreshed.
 
 For a Git worktree, `branch` and `head` identify the checked-out branch and full base commit. A detached checkout has a null branch. A branch without a first commit has a null head. A plain directory has `source="directory"` and null Git fields. A failed Git observation can return `source="unknown"` with a reason. A null `dirty` value means the state is unavailable.
 
@@ -16,6 +16,14 @@ For a Git worktree, `branch` and `head` identify the checked-out branch and full
 - `file_state` describes the whole file. For tracked paths GrepHopper compares the indexed bytes with the Git blob at the same path in `head`. The cached blob ID uses Git's object format. The existing `digest` remains the SHA-256 of the raw file. Checkout conversions such as CRLF can produce `modified` even when `dirty` is false. A change staged in Git can leave `dirty` true while the file on disk matches `head`.
 
 Published projects use the existing `project`, `branch` and `sha` fields around the result. They never inherit the state of a local checkout.
+
+## Local Git revisions
+
+With [`revision`](usage.md#revision), GrepHopper resolves a local ref or full commit ID once per call. It reads raw Git blobs under one configured root, applies the usual file filters and builds a separate SQLite index. Paths are relative to that root, including when it is a subdirectory. This runs offline, skips working tree refresh and uses lexical search and the native graph without models, annotations or notes. The response includes the requested `revision` and resolved `sha`. Use the latter as `revision` for later reads and pages.
+
+The first request can be expensive even for a single file. A server keeps at most one completed index keyed by root and SHA. It checks the requested revision again on every call. Building the index may require more than 256 MiB of temporary disk space. GrepHopper discards indexes larger than 256 MiB after the call. Separate CLI invocations rebuild the index.
+
+The temporary database contains plaintext source, potentially including deleted code. Enable `--allow-revisions` only for trusted MCP and HTTP clients. GrepHopper uses a private directory outside the workspace and removes it on eviction, snapshot failure or normal shutdown. An abrupt termination can leave temporary files behind.
 
 ## Static graph
 

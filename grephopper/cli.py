@@ -8,7 +8,16 @@ from contextlib import closing
 from functools import partial
 from pathlib import Path
 
-from . import __version__, api, http_api, knowledge, mcp, research_model, search
+from . import (
+    __version__,
+    api,
+    http_api,
+    knowledge,
+    mcp,
+    research_model,
+    revision_index,
+    search,
+)
 from . import workspace as ws
 
 
@@ -90,6 +99,12 @@ def parser():
     )
     http.add_argument("socket")
     server = commands.add_parser("serve", help="Serve MCP on stdin/stdout")
+    for service in (server, http):
+        service.add_argument(
+            "--allow-revisions",
+            action="store_true",
+            help="Allow clients to read local Git history, including deleted code",
+        )
     server.add_argument(
         "--allow-memory", action="store_true", help="Allow agents to create draft notes"
     )
@@ -103,7 +118,7 @@ def parser():
         "verify", help="Approve a reviewed draft for retrieval"
     ).add_argument("id")
     for name in api.TOOLS:
-        spec = api.schema(name, True)
+        spec = api.schema(name, True, allow_revisions=True)
         cmd = commands.add_parser(name, help=spec["description"])
         if name in api.RESEARCH_TOOLS:
             _research_option(cmd, "--synthesize")
@@ -169,6 +184,15 @@ def _tracked(cmd, projects, branch, opts):
     return api.invoke_project(allowed, cmd, opts)
 
 
+def _workspace_roots(db, roots):
+    stored = ws.setting(db, "roots")
+    if not (stored or roots):
+        raise ValueError("Workspace has no roots")
+    if stored is not None and roots and stored != roots:
+        raise ValueError("Workspace roots differ from --db")
+    return stored or roots
+
+
 def run(opts):
     cmd = opts.pop("cmd")
     profile = opts.pop("research_model", None)
@@ -179,11 +203,15 @@ def run(opts):
     projects = opts.pop("projects")
     branch = opts.pop("branch")
     if cmd == "track" or projects or branch is not None:
+        if "revision" in opts or opts.get("allow_revisions"):
+            raise ValueError("Use --branch to select a published project branch")
         if roots or explicit is not None or graph or snapshot or profile:
             raise ValueError(
                 "Local workspace and research options cannot be used with tracking"
             )
         return _tracked(cmd, projects, branch, opts)
+    if snapshot and "revision" in opts:
+        raise ValueError("Choose either --snapshot or --revision")
     if profile is not None:
         required = "allow_synthesis" if cmd == "serve" else "synthesize"
         if not opts.get(required):
@@ -198,12 +226,22 @@ def run(opts):
         raise ValueError("Provide --root to initialize this --db")
     synthesis = opts.pop("allow_synthesis", False) if cmd == "serve" else cmd != "http"
     write = opts.pop("allow_memory", False)
+    allow_revisions = opts.pop("allow_revisions", False)
+    # A one-shot revision query needs no live index. An explicit existing
+    # database still determines (and limits) the set of permitted roots.
+    if "revision" in opts:
+        if explicit and path.exists():
+            with ws.open_snapshot(path) as db:
+                if db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+                ).fetchone():
+                    roots = _workspace_roots(db, roots)
+                elif not roots:
+                    raise ValueError("Workspace has no roots")
+        with revision_index.Cache(roots) as cache:
+            return api.invoke_revision(cache, roots, cmd, opts)
     with closing(ws.connect(path)) as db:
-        roots = roots or ws.setting(db, "roots")
-        if not roots:
-            raise ValueError("Workspace has no roots")
-        if ws.setting(db, "roots", roots) != roots:
-            raise ValueError("Workspace roots differ from --db")
+        roots = _workspace_roots(db, roots)
         if snapshot and (
             cmd
             in (
@@ -221,6 +259,10 @@ def run(opts):
             raise ValueError("--snapshot needs an existing index and a read-only query")
 
         def call(name, args):
+            if "revision" in args:
+                if not allow_revisions:
+                    raise ValueError("Local Git history is disabled")
+                return api.invoke_revision(cache, roots, name, args)
             with ws.locked(path), db:
                 if not snapshot:
                     stats = ws.refresh(db, roots, graph)
@@ -242,11 +284,16 @@ def run(opts):
                     return ws.remember(db, **args, verified=verified)
                 return api.invoke(db, name, args, synthesis, research_model=selection)
 
-        if cmd == "http":
-            return http_api.serve(opts["socket"], call)
-        if cmd == "serve":
-            return mcp.serve(call, write, synthesis)
-        return call(cmd, opts)
+        with revision_index.Cache(roots) as cache:
+            if cmd == "http":
+                return http_api.serve(
+                    opts["socket"], call, allow_revisions=allow_revisions
+                )
+            if cmd == "serve":
+                return mcp.serve(
+                    call, write, synthesis, allow_revisions=allow_revisions
+                )
+            return call(cmd, opts)
 
 
 def main():

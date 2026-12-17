@@ -56,6 +56,10 @@ class PublishedIndex(sqlite3.Connection):
     """Reader for a complete Git index whose source of truth is the stored blobs."""
 
 
+class RevisionIndex(PublishedIndex):
+    """Local Git snapshot with only lexical postings and the native graph."""
+
+
 _EDGE_VIEW = """CREATE VIEW IF NOT EXISTS edge_evidence AS
     SELECT e.*, 'native' AS origin FROM edges e"""
 
