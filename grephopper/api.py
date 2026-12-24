@@ -36,6 +36,10 @@ P = string("Exact repository-relative indexed path")
 R = string("Absolute indexed repository root")
 SCOPE = dict(
     repo=R,
+    active_path=string(
+        "Canonical absolute active file or root. Use '*' for all roots. "
+        "Explicit repo/repos and comparisons take precedence. Working copy only."
+    ),
     repos=dict(
         type="array",
         items=R,
@@ -57,6 +61,16 @@ SEARCH_OPTIONS = dict(
     ),
     diagnostics=dict(
         type="boolean", default=False, description="Include retrieval diagnostics"
+    ),
+    lexical=dict(
+        type="boolean",
+        default=False,
+        description="Use text, graph and verified notes without model calls for this request.",
+    ),
+    behavioral=dict(
+        type="boolean",
+        default=False,
+        description="Try implementation clues on descriptive queries and related call sites in explain mode.",
     ),
 )
 LIMIT = integer(1, 50)
@@ -178,12 +192,43 @@ TOOLS = {
     "search": (
         search.search,
         "Rank matching symbols across indexed repositories. Read source before relying on matches.",
-        dict(query=Q, limit=dict(LIMIT, default=10), **SEARCH_OPTIONS),
+        dict(
+            query=Q,
+            limit=dict(LIMIT, default=10),
+            fast=dict(
+                type="boolean",
+                default=False,
+                description="For intent=definition and limit=1, allow an unambiguous exact name "
+                "to skip full ranking and model calls. Score reflects the identifier only.",
+            ),
+            **SEARCH_OPTIONS,
+        ),
     ),
     "get_context": (
         search.context,
         "Collect cited code and verified memory for a task under an estimated token budget.",
-        dict(query=Q, budget=BUDGET, mode=MODE, **SEARCH_OPTIONS),
+        dict(
+            query=Q,
+            budget=BUDGET,
+            mode=MODE,
+            compact=dict(
+                type="boolean",
+                default=False,
+                description="Share file metadata. Resolve evidence[i].file in the zero-based files array.",
+            ),
+            adaptive=dict(
+                type="boolean",
+                default=False,
+                description="Use 3000 tokens for named lookups or 4500 for descriptions unless budget is explicit.",
+            ),
+            assess=dict(
+                type="boolean",
+                default=False,
+                description="Flag missing conditions or possible counterevidence in visible excerpts. "
+                "Unverified means no conclusion. evidence_index starts at 0, line at 1.",
+            ),
+            **SEARCH_OPTIONS,
+        ),
     ),
     "read": (
         ws.read,
@@ -299,6 +344,7 @@ def _project_schema(name, projects):
         )
     else:
         spec = schema(name)
+        spec["inputSchema"]["properties"].pop("active_path", None)
         spec["description"] = TOOLS[name][1] + (
             " Returns the published project, branch, SHA, status and result."
         )
@@ -336,6 +382,10 @@ def invoke_project(projects, name, args):
         )
     branch = args.pop("branch", None)
     with tracking.snapshot(project, branch, expected_id=expected_id) as (db, meta):
+        if name == "get_context":
+            # As for a pinned local revision, the public response includes
+            # the version metadata, even if the client requests compact files.
+            return dict(meta, result=search.context(db, **args, _envelope=meta))
         return dict(meta, result=invoke(db, name, args))
 
 
@@ -389,6 +439,8 @@ def invoke_revision(cache, roots, name, args):
     validate(args, schema(name, allow_revisions=True)["inputSchema"])
     args = args.copy()
     revision = args.pop("revision")
+    if "active_path" in args:
+        raise ValueError("Use repo instead of active_path with revision")
     root = revisions.select_root(
         roots, repo=args.get("repo", ""), repos=args.get("repos")
     )

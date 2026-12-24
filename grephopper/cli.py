@@ -19,6 +19,7 @@ from . import (
     search,
 )
 from . import workspace as ws
+from .scope import active_root
 
 
 def _research_option(command, required):
@@ -83,11 +84,34 @@ def parser():
     p.add_argument("--branch", help="Tracked branch (default remote HEAD)")
     commands = p.add_subparsers(dest="cmd", required=True)
     _tracking_commands(commands)
-    commands.add_parser("index", help="Refresh the workspace")
+    index = commands.add_parser("index", help="Refresh the workspace")
+    index.add_argument(
+        "--prepare-search",
+        action="store_true",
+        help="Also build or update lexical search tables now, before the first query",
+    )
     warm = commands.add_parser(
         "warm", help="Precompute local embedding vectors for indexed symbols"
     )
-    warm.add_argument("--limit", type=int, default=1000)
+    amount = warm.add_mutually_exclusive_group()
+    amount.add_argument(
+        "--limit",
+        type=int,
+        default=1000,
+        help="Maximum new vectors (1-10000, default 1000)",
+    )
+    amount.add_argument(
+        "--all",
+        dest="limit",
+        action="store_const",
+        const=None,
+        help="Fill the initial number of missing vectors in batches, releasing the lock between them",
+    )
+    warm.add_argument(
+        "--progress",
+        action="store_true",
+        help="Report coverage to stderr after each batch",
+    )
     enrich = commands.add_parser(
         "enrich",
         help="Send excerpts to the configured model and cache generated search hints",
@@ -99,6 +123,10 @@ def parser():
     )
     http.add_argument("socket")
     server = commands.add_parser("serve", help="Serve MCP on stdin/stdout")
+    server.add_argument(
+        "--active-path",
+        help="Default local search, context and grep to the root containing this file or directory",
+    )
     for service in (server, http):
         service.add_argument(
             "--allow-revisions",
@@ -193,6 +221,36 @@ def _workspace_roots(db, roots):
     return stored or roots
 
 
+_WARM_BATCH = 32
+
+
+def _warm_batches(path, db, limit, progress):
+    if limit is not None and not 1 <= limit <= 10000:
+        raise ValueError("Prewarm limit must be in the range 1 through 10000")
+    new = 0
+    while True:
+        batch = _WARM_BATCH if limit is None else min(_WARM_BATCH, limit - new)
+        # Re-select missing documents from the current index under the same
+        # lock as their writes. Another client may refresh between batches.
+        with ws.locked(path), db:
+            result = search.prewarm(db, limit=batch)
+        pending = result["pending"]
+        if pending and not result["new"]:
+            raise ValueError("No embedding progress")
+        if not new:
+            initial = result["new"] + pending
+            limit = initial if limit is None else min(limit, initial)
+        new += result["new"]
+        if progress:
+            print(
+                f"warm: covered={result['covered']}/{result['total']} new={new} pending={pending}",
+                file=sys.stderr,
+                flush=True,
+            )
+        if not pending or new >= limit:
+            return dict(result, new=new)
+
+
 def run(opts):
     cmd = opts.pop("cmd")
     profile = opts.pop("research_model", None)
@@ -258,6 +316,13 @@ def run(opts):
         ):
             raise ValueError("--snapshot needs an existing index and a read-only query")
 
+        if cmd == "warm":
+            with ws.locked(path), db:
+                ws.refresh(db, roots, graph)
+                if opts["limit"] is not None and not opts["progress"]:
+                    return search.prewarm(db, limit=opts["limit"])
+            return _warm_batches(path, db, **opts)
+
         def call(name, args):
             if "revision" in args:
                 if not allow_revisions:
@@ -267,9 +332,10 @@ def run(opts):
                 if not snapshot:
                     stats = ws.refresh(db, roots, graph)
                 if name == "index":
-                    return dict(database=str(path), roots=roots, sync=stats)
-                if name == "warm":
-                    return search.prewarm(db, **args)
+                    result = dict(database=str(path), roots=roots, sync=stats)
+                    if args.get("prepare_search"):
+                        result.update(search.prepare_search(db))
+                    return result
                 if name == "enrich":
                     return knowledge.enrich(db, **args)
                 if name == "verify":
@@ -290,8 +356,18 @@ def run(opts):
                     opts["socket"], call, allow_revisions=allow_revisions
                 )
             if cmd == "serve":
+                active = opts.get("active_path")
+                if active and active != "*":
+                    active = active_root(
+                        str(Path(active).expanduser().resolve()), roots
+                    )
                 return mcp.serve(
-                    call, write, synthesis, allow_revisions=allow_revisions
+                    call,
+                    write,
+                    synthesis,
+                    allow_revisions=allow_revisions,
+                    active_path=active,
+                    roots=roots,
                 )
             return call(cmd, opts)
 

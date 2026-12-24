@@ -11,12 +11,13 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 
+from grephopper import search
 from tests.test_tracking_git import git
 
 
 class LocalAPI(unittest.TestCase):
     @contextmanager
-    def serve(self, root, *flags):
+    def serve(self, *roots, flags=()):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             path = Path(tmp) / "reader.sock"
             proc = subprocess.Popen(
@@ -24,8 +25,7 @@ class LocalAPI(unittest.TestCase):
                     sys.executable,
                     "-m",
                     "grephopper",
-                    "--root",
-                    str(root),
+                    *(arg for root in roots for arg in ("--root", str(root))),
                     "--db",
                     tmp + "/state.sqlite3",
                     "http",
@@ -33,7 +33,9 @@ class LocalAPI(unittest.TestCase):
                     *flags,
                 ],
                 env={
-                    k: v for k, v in os.environ.items() if not k.startswith("GREPHOPPER_")
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith("GREPHOPPER_")
                 },
             )
             try:
@@ -88,6 +90,55 @@ class LocalAPI(unittest.TestCase):
                 post("research", query="test", research_model="astra-low")[0], 400
             )
 
+    def test_scoped_search_and_compact_context(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        a, b = base / "client", base / "server"
+        for root in (a, b):
+            root.mkdir()
+            (root / "payment.py").write_text(
+                f"def retry_payment(): return {root.name!r}\n"
+            )
+        active = str(b / "payment.py")
+        with self.serve(a, b) as post:
+            status, matches = post("grep", query="retry_payment", active_path=active)
+            self.assertEqual(status, 200)
+            self.assertEqual([m["repo"] for m in matches["matches"]], [str(b)])
+            status, hits = post(
+                "search",
+                query="retry_payment",
+                active_path=active,
+                fast=True,
+                intent="definition",
+                limit=1,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(hits[0]["repo"], str(b))
+            self.assertEqual(hits[0]["reasons"], ["exact identifier"])
+            query = "How can we retry payment failures?"
+            status, result = post(
+                "get_context",
+                query=query,
+                active_path=active,
+                compact=True,
+                adaptive=True,
+                assess=True,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(result["budget"], 4500)
+            self.assertLessEqual(search._tokens(result), result["estimated_tokens"])
+            self.assertLessEqual(result["estimated_tokens"], result["budget"])
+            self.assertEqual(result["assessment"]["status"], "unverified")
+            self.assertEqual([f["repo"] for f in result["files"]], [str(b)])
+            file = result["files"][result["evidence"][0]["file"]]
+            self.assertEqual(file["digest"], matches["matches"][0]["digest"])
+            self.assertEqual(file["provenance"], hits[0]["provenance"])
+            status, plain = post("get_context", query=query)
+            self.assertEqual(status, 200)
+            self.assertEqual(plain["budget"], 3000)
+            self.assertNotIn("files", plain)
+            self.assertNotIn("assessment", plain)
+            self.assertEqual({e["repo"] for e in plain["evidence"]}, {str(a), str(b)})
+
     def test_revision_opt_in(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         git(root, "init", "-qb", "main")
@@ -98,7 +149,7 @@ class LocalAPI(unittest.TestCase):
         sha = git(root, "rev-parse", "HEAD")
         path.write_text("maxAttempts = 7\n")
         for flags in ([], ["--allow-revisions"]):
-            with self.subTest(flags=flags), self.serve(root, *flags) as request:
+            with self.subTest(flags=flags), self.serve(root, flags=flags) as request:
                 status, tools = request("tools", "GET")
                 self.assertEqual(status, 200)
                 self.assertEqual(
@@ -115,6 +166,14 @@ class LocalAPI(unittest.TestCase):
                     continue
                 self.assertEqual(status, 200)
                 self.assertEqual(reply["sha"], sha)
+                status, error = request(
+                    "get_context",
+                    query="maxAttempts",
+                    active_path=str(path),
+                    revision=sha,
+                )
+                self.assertEqual(status, 400)
+                self.assertIn("active_path", error["error"])
                 match = reply["result"]["matches"][0]
                 self.assertEqual(match["text"], "maxAttempts = 3")
                 status, page = request("read", path=path.name, revision=reply["sha"])

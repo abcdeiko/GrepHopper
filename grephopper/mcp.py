@@ -4,6 +4,7 @@ import json
 import sys
 
 from . import __version__, api
+from .scope import active_root
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -28,7 +29,15 @@ def _revision_hint(name, args, projects, allow_revisions):
 
 
 def dispatch(
-    req, call, write=False, synthesis=False, *, projects=None, allow_revisions=False
+    req,
+    call,
+    write=False,
+    synthesis=False,
+    *,
+    projects=None,
+    allow_revisions=False,
+    active_path=None,
+    roots=(),
 ):
     if (
         not isinstance(req, dict)
@@ -73,6 +82,12 @@ def dispatch(
                 "Static relationships are candidates."
             ),
         )
+        if active_path and projects is None:
+            selected = "all roots" if active_path == "*" else repr(active_path)
+            result["instructions"] += (
+                f" Default working-copy scope for search, get_context and grep: {selected}. "
+                "Override with repo/repos, or active_path='*' for all roots."
+            )
         if allow_revisions and projects is None:
             result["instructions"] += (
                 " For committed code, pass revision to grep, search, get_context or read. "
@@ -89,12 +104,33 @@ def dispatch(
             return error(uid, -32602, "Unknown or disabled tool")
         args = params.get("arguments", {})
         try:
+            if (
+                projects is None
+                and name in ("search", "get_context", "grep")
+                and isinstance(args, dict)
+                and args.keys().isdisjoint({"revision", "repo", "repos", "active_path"})
+            ):
+                # Optional client extension, deliberately scoped to this call.
+                meta = params.get("_meta")
+                if isinstance(meta, dict) and "grephopper/activePath" in meta:
+                    args = dict(args, active_path=meta["grephopper/activePath"])
+                elif active_path:
+                    args = dict(args, active_path=active_path)
             api.validate(args, schema(name)["inputSchema"])
         except ValueError as exc:
             hint = _revision_hint(name, args, projects, allow_revisions)
             return error(uid, -32602, str(exc) + hint)
         try:
+            selected = None
+            if (
+                roots
+                and args.get("active_path")
+                and args.keys().isdisjoint({"revision", "repo", "repos"})
+            ):
+                selected = active_root(args["active_path"], roots) or "*"
             data = call(name, args)
+            if name == "overview" and active_path and projects is None:
+                data = dict(data, default_search_root=active_path)
             result = dict(
                 content=[
                     dict(
@@ -106,6 +142,10 @@ def dispatch(
                 ],
                 isError=False,
             )
+            # Report the selected root even for empty hits. Comparisons may
+            # span more roots, as shown by diagnostics.scope in the payload.
+            if selected:
+                result["_meta"] = {"grephopper/activeRoot": selected}
         except Exception as exc:
             result = dict(content=[dict(type="text", text=str(exc))], isError=True)
     else:
@@ -113,7 +153,16 @@ def dispatch(
     return dict(jsonrpc="2.0", id=uid, result=result)
 
 
-def serve(call, write=False, synthesis=False, *, projects=None, allow_revisions=False):
+def serve(
+    call,
+    write=False,
+    synthesis=False,
+    *,
+    projects=None,
+    allow_revisions=False,
+    active_path=None,
+    roots=(),
+):
     for line in sys.stdin.buffer:
         try:
             req = json.loads(line)
@@ -124,6 +173,8 @@ def serve(call, write=False, synthesis=False, *, projects=None, allow_revisions=
                 synthesis,
                 projects=projects,
                 allow_revisions=allow_revisions,
+                active_path=active_path,
+                roots=roots,
             )
         except (ValueError, RecursionError):
             response = error(None, -32700, "Parse error")

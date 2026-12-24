@@ -1,8 +1,25 @@
-# GrepHopper 0.3
+# GrepHopper 0.4.0
 
 Локальный поиск и исследование исходного кода через CLI и MCP. Один индекс может объединять несколько репозиториев. В базовом режиме нужны Python 3.11+, Git и macOS или Linux. Модель, аккаунт и сетевое подключение для этого режима не нужны.
 
 Для семантического поиска установите модель E5 командой `./bin/setup-vectors`, затем запустите `./bin/grephopper-semantic --root /path/project serve`. Подробности приведены в [руководстве по режимам, MCP и HTTP API](docs/usage.md).
+
+## Что изменилось в 0.4.0
+
+- **Поиск в нескольких проектах.** GrepHopper проверяет состояние Git параллельно, до четырёх корней за раз. Передайте путь к открытому файлу через `--active-path` в CLI или `active_path` в MCP, чтобы искать в его репозитории. Для межпроектного запроса можно [явно выбрать несколько корней](docs/usage.md#active-path).
+- **Контекст для вопросов о поведении.** Флаг `--behavioral` помогает найти реализацию по описанию и показать место вызова вместе с кодом функции. `--compact` выносит повторяющиеся сведения о файлах в отдельный список. `--adaptive` выбирает бюджет в 3 000 или 4 500 токенов. Явный `--budget` имеет приоритет.
+- **Проверка предпосылок.** С флагом `--assess` команда `get_context` может указать на противоположное условие или на пробел в цитатах. Это подсказка для [проверки исходного кода](docs/search.md#recover-compact-citations). Она не подтверждает и не опровергает ответ.
+- **Индексация и модели.** `index --prepare-search` готовит лексический индекс заранее. Для E5 ускорены повторные запросы и выборка векторов по проекту, для Marian — перевод. Пока `warm --all --progress` заполняет кеш порциями, [поиск с `--lexical`](docs/search.md#search-while-the-cache-fills) доступен без вызова моделей.
+
+Из корня GrepHopper можно быстро найти определение по точному имени и собрать контекст для вопроса об обновлении индекса.
+
+```sh
+./bin/grephopper search prepare_search --intent definition --limit 1 --fast
+./bin/grephopper get_context 'How does prepare_search build the lexical index?' \
+  --active-path "$PWD/grephopper/search.py" --behavioral --compact --adaptive --assess
+```
+
+Быстрый режим срабатывает для однозначного имени. Если объявлений несколько, GrepHopper использует обычное ранжирование.
 
 ## Что изменилось в 0.3
 
@@ -28,12 +45,14 @@
 ```sh
 ./bin/grephopper index
 ./bin/grephopper overview
-./bin/grephopper-semantic feature_map --semantic --query "Как обновляется индекс?"
+./bin/grephopper feature_map --query refresh
 ./bin/grephopper search 'get_context'
 ./bin/grephopper get_context 'How are source notes verified?' --budget 2000
 ./bin/grephopper research 'How is a workspace refreshed?'
 ./bin/grephopper impact refresh
 ```
+
+Если хотите подготовить поиск при первой индексации, используйте `./bin/grephopper index --prepare-search`. После установки E5 можно найти модули по смыслу вопроса командой `./bin/grephopper-semantic feature_map --semantic --query "Как обновляется индекс?"`.
 
 Для другого проекта укажите каталог перед командой. Повторите `--root`, чтобы искать сразу в нескольких деревьях.
 
@@ -108,7 +127,7 @@ args = ["--root", "/path/project", "serve"]
 
 По умолчанию сервер проверяет изменения перед каждым вызовом, включая незакоммиченные правки на диске. Для чтения последнего индекса без обновления в CLI есть `--snapshot`. Несохранённые буферы редактора недоступны.
 
-Для рабочей копии проверяйте `provenance` в `overview` и у каждого найденного файла в `search`, `get_context`, `grep` и `read`. В `trace` и `impact` сведения о каждом файле доступны в `provenance_by_file[repo][path]`. Ветка и `head` относятся к моменту индексации. Например, `file_state: "modified"` означает, что байты файла отличаются от указанного коммита. [Как читать сведения о версии](docs/usage.md#provenance)
+Для рабочей копии проверяйте `provenance` в `overview` и у каждого найденного файла в `search`, `get_context`, `grep` и `read`. Если включён `compact`, ищите `provenance` в `files[]` по индексу `evidence[i].file`. В `trace` и `impact` сведения о каждом файле доступны в `provenance_by_file[repo][path]`. Ветка и `head` относятся к моменту индексации. Например, `file_state: "modified"` означает, что байты файла отличаются от указанного коммита. [Как читать сведения о версии](docs/usage.md#provenance)
 
 Для доступа к истории добавьте `"--allow-revisions"` после `"serve"` в `args`. Включайте его только для доверенного клиента. Ему станет доступен и код, удалённый из рабочей копии. После перезапуска проверьте в `tools/list`, что у `read` появился [параметр `revision`](docs/usage.md#revision). Для [опубликованных веток](#ветки-gitlab) используйте отдельный сервер с `--project`.
 
@@ -171,7 +190,10 @@ GrepHopper строит граф вызовов и ссылок локально
 ## Документация и проверка
 
 - [Охват и обновление индекса](docs/index.md)
-- [Поиск и бюджет](docs/search.md)
+- [Поиск в репозитории открытого файла](docs/usage.md#active-path)
+- [Бюджет контекста и проверка цитат](docs/usage.md#как-подобрать-контекст)
+- [Настройки поиска](docs/search.md)
+- [Проверка поиска в CI и с локальными моделями](docs/search.md#retrieval-regression-checks)
 - [Исследование и ревью](docs/research.md)
 
 ```sh

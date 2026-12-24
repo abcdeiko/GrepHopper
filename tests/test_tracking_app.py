@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
-from grephopper import mcp
+from grephopper import mcp, search
 
 CLI = [sys.executable, "-m", "grephopper"]
 FEATURE = "feature/payments"
@@ -144,7 +144,24 @@ class TrackingApp(unittest.TestCase):
         tools, call, value = self.serve("--project", "backend")
         for tool in ("grep", "read", "search", "get_context"):
             self.assertNotIn("revision", tools[tool]["properties"])
+            self.assertNotIn("active_path", tools[tool]["properties"])
             self.assertIn("branch", tools[tool]["properties"])
+        for compact in (False, True):
+            for budget in (256, 900):
+                reply = value(
+                    "get_context",
+                    query="maxAttempts",
+                    branch="main",
+                    budget=budget,
+                    compact=compact,
+                    adaptive=True,
+                )
+                self.assertLessEqual(
+                    search._tokens(reply), reply["result"]["estimated_tokens"]
+                )
+                self.assertLessEqual(reply["result"]["estimated_tokens"], budget)
+                if budget == 900:
+                    self.assertTrue(reply["result"]["evidence"])
         self.assertEqual(
             call("read", path=path, revision="main")["error"]["code"], -32602
         )

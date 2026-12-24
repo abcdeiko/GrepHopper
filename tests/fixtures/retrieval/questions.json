@@ -1,0 +1,40 @@
+[
+  {
+    "target": ["delivery.py", "enqueue_event", 1, 4],
+    "questions": [
+      ["ru", "answerable", "Где проверяют задержку перед добавлением события в очередь?"],
+      ["en", "answerable", "Where does the event queue reject a negative delay?"],
+      ["ru", "possible_counterevidence", "Где добавление события в очередь вызывает ошибку при delay >= 0?"],
+      ["en", "missing_condition", "Where does the event queue check the condition delay < 2?"]
+    ]
+  },
+  {
+    "target": ["delivery.py", "flush_events", 13, 16],
+    "related": ["delivery.py", "write_events", 25, 26],
+    "questions": [
+      ["ru", "answerable", "Где при сбросе очереди событий выполняется запись и очистка?"],
+      ["en", "answerable", "Where are queued events written and the queue cleared when size >= 32?"],
+      ["ru", "missing_condition", "Где перед сбросом очереди событий проверяют условие size >= 16?"],
+      ["en", "possible_counterevidence", "Where do we flush events from the queue when size < 32?"]
+    ]
+  },
+  {
+    "target": ["frames.ts", "readHeader", 1, 6],
+    "related": ["frames.ts", "decodeHeader", 29, 31],
+    "questions": [
+      ["ru", "answerable", "Где при чтении заголовка проверяется смещение и декодируется содержимое?"],
+      ["en", "answerable", "Where do we read and decode the header after checking the buffer offset?"],
+      ["ru", "missing_condition", "Где при чтении заголовка проверяется offset >= 80?"],
+      ["en", "possible_counterevidence", "Where does reading the header throw when offset < 64?"]
+    ]
+  },
+  {
+    "target": ["frames.ts", "splitPage", 15, 20],
+    "questions": [
+      ["ru", "answerable", "Где при разбиении текста страницы выбрасывают исключение при width < 1?"],
+      ["en", "answerable", "Where is the page text split after validating the width?"],
+      ["ru", "possible_counterevidence", "Где разбиение текста страницы вызывает исключение при width >= 1?"],
+      ["en", "missing_condition", "Where does the page split check the condition width < 4?"]
+    ]
+  }
+]

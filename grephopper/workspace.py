@@ -13,7 +13,7 @@ from pathlib import Path
 from . import index, knowledge
 from . import memory as archive
 from .lines import physical_lines
-from .scope import make_scope, sql_scope
+from .scope import active_repo, make_scope, sql_scope
 
 
 def connect(path):
@@ -337,6 +337,7 @@ def grep(
     exclude_glob="",
     source="",
     whole_identifier=False,
+    active_path="",
     _provenance=None,
 ):
     """Literal, case-sensitive lookup over indexed text, with stable pagination."""
@@ -347,6 +348,8 @@ def grep(
         if whole_identifier
         else None
     )
+    if not repo and repos is None:
+        repo = active_repo(db, active_path)
     scope = make_scope(repo, repos, language, path_glob, exclude_glob, source)
     where, args = sql_scope(db, scope, alias="f")
     results = []

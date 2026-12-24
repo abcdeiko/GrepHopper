@@ -1,6 +1,7 @@
 import hashlib
 import unittest
 
+from grephopper import search
 from tests import test_app
 from tests.test_tracking_git import git
 
@@ -149,6 +150,39 @@ class RevisionApplication(unittest.TestCase):
                 )
                 self.assertNotIn("maxAttempts = 7", str(error))
         self.assertEqual(self.state(), before)
+
+    def test_cli_fast_definition_and_compact_revision_budget(self):
+        git(self.a, "add", "store.py")
+        git(self.a, "commit", "-qm", "store")
+        committed = self.file.read_bytes()
+        self.file.write_text("def restore_purchase(): return False\n")
+        args = ("restore_purchase", "--repo", self.repo, "--revision", "HEAD")
+        found = self.cli(
+            "search", *args, "--intent", "definition", "--limit", "1", "--fast"
+        )
+        self.assertEqual(found["sha"], git(self.a, "rev-parse", "HEAD"))
+        (hit,) = found["result"]
+        self.assertEqual(hit["reasons"], ["exact identifier"])
+        reply = self.cli(
+            "get_context",
+            *args,
+            "--adaptive",
+            "--compact",
+            "--assess",
+            "--budget",
+            "320",
+        )
+        self.assertEqual(reply["sha"], found["sha"])
+        result = reply["result"]
+        self.assertEqual(result["budget"], 320)
+        self.assertLessEqual(search._tokens(reply), result["estimated_tokens"])
+        self.assertLessEqual(result["estimated_tokens"], result["budget"])
+        self.assertEqual(result["assessment"]["status"], "unverified")
+        excerpt = result["evidence"][0]
+        self.assertEqual(excerpt["text"], committed.decode().rstrip())
+        file = result["files"][excerpt["file"]]
+        self.assertEqual(file["path"], hit["path"])
+        self.assertEqual(file["digest"], hashlib.sha256(committed).hexdigest())
 
     def test_sha_keeps_symbol_and_pages_pinned_after_branch_moves(self):
         args = ("read", "retry.go", "--repo", self.repo)

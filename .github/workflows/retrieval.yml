@@ -1,0 +1,21 @@
+name: Retrieval quality
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  retrieval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -B -m unittest -v tests.test_retrieval_eval
+        env:
+          PYTHONHASHSEED: "0"

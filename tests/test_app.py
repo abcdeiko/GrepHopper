@@ -113,6 +113,87 @@ class Application(unittest.TestCase):
                 p.stdin.close()
                 p.wait(timeout=10)
 
+    def test_lexical_preparation_reports_partial_caches_without_loading_models(self):
+        info = self.cli("index", "--prepare-search")
+        with sqlite3.connect(info["database"]) as db:
+            self.addCleanup(db.close)
+            db.execute(
+                "INSERT INTO retrieval_vectors SELECT 'test', id, X'0000803F' "
+                "FROM retrieval_docs WHERE repo=? LIMIT 1",
+                (str(self.a),),
+            )
+        self.env["GREPHOPPER_E5_DIR"] = str(self.root / "no-model")
+        stats = self.cli("index", "--prepare-search")
+        self.assertEqual(
+            stats["vector_cache"],
+            [dict(provider="test", covered=1, pending=stats["search_documents"] - 1)],
+        )
+        self.file.write_text("def update_cart(): return 42\n")
+        self.assertEqual(self.cli("index", "--prepare-search")["vector_cache"], [])
+
+    def test_mcp_explicit_all_roots_applies_even_with_a_textual_hint(self):
+        (self.b / "shared.py").write_text("def restore_purchase(): return False\n")
+        query = dict(query="client restore_purchase", diagnostics=True)
+        with self.serve("--active-path", "*") as (_, call, value):
+            self.assertEqual(value("overview")["default_search_root"], "*")
+            data = call("search", **query)["result"]
+            self.assertEqual(data["_meta"]["grephopper/activeRoot"], "*")
+            result = json.loads(data["content"][0]["text"])
+            self.assertEqual(result, value("search", active_path="*", **query))
+            self.assertEqual(result["diagnostics"]["scope"], "all")
+            self.assertEqual(
+                {hit["repo"] for hit in result["hits"]}, {str(self.a), str(self.b)}
+            )
+            other = value("search", active_path=str(self.b), **query)
+            self.assertEqual(other["diagnostics"]["scope"], [str(self.b)])
+
+    def test_lexical_preparation_active_file_and_compact_mcp(self):
+        info = self.cli("index", "--prepare-search")
+        self.assertTrue(info["search_prepared"])
+        self.assertEqual(info["search_documents"], info["sync"]["symbols"])
+        self.assertEqual(info["vector_cache"], [])
+        with sqlite3.connect(info["database"]) as db:
+            self.addCleanup(db.close)
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM retrieval_pending").fetchone()[0], 0
+            )
+            self.assertGreater(
+                db.execute("SELECT COUNT(*) FROM retrieval_terms").fetchone()[0], 0
+            )
+        self.assertFalse(
+            self.cli("grep", "process_invoice", "--active-path", str(self.file))[
+                "matches"
+            ]
+        )
+        with self.serve("--active-path", str(self.file)) as (tools, call, value):
+            self.assertIn("active_path", tools["search"]["inputSchema"]["properties"])
+            self.assertEqual(value("overview")["default_search_root"], str(self.a))
+            empty = call("grep", query="process_invoice")["result"]
+            self.assertEqual(empty["_meta"]["grephopper/activeRoot"], str(self.a))
+            self.assertFalse(value("grep", query="process_invoice")["matches"])
+            self.assertTrue(
+                value("grep", query="process_invoice", active_path="*")["matches"]
+            )
+            ctx = value(
+                "get_context", query="restore_purchase", adaptive=True, compact=True
+            )
+            self.assertEqual(ctx["budget"], 3000)
+            self.assertEqual(
+                ctx["files"][ctx["evidence"][0]["file"]]["repo"], str(self.a)
+            )
+            self.assertEqual(
+                value("search", query="process_invoice", repo=str(self.b))[0]["repo"],
+                str(self.b),
+            )
+        self.file.write_text("def update_cart(): return 42\n")
+        self.cli("index", "--prepare-search")
+        self.assertEqual(
+            self.cli(
+                "--snapshot", "search", "restore_purchase", "--intent", "definition"
+            ),
+            [],
+        )
+
     def test_protocol_and_live_refresh(self):
         with self.serve() as (tools, call, value):
             self.assertNotIn("remember", tools)

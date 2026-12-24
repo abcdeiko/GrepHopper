@@ -24,6 +24,10 @@ _TEST_PATH = re.compile(
     r"(?:^|[/_.-])(?:__tests__|(?:android|unit|integration|ui)?tests?|specs?)(?:[/_.-]|$)",
     re.I,
 )
+_QUOTES = str.maketrans({ch: " " for ch in """'"\x60‘’“”«»"""})
+_COMPARE_COMMAND = re.compile(
+    r"(?:(?:please|пожалуйста),?\s+)?(?:compare|сравни(?:те|ть)?)\s+\S", re.I
+)
 
 
 @lru_cache(maxsize=8192)
@@ -87,7 +91,57 @@ def make_scope(
     )
 
 
-def named_roots(db, query):
+def active_root(path, roots):
+    """Map a client-supplied path to the innermost known root, without opening it."""
+    if not path or path == "*":
+        return ""
+    active = PurePosixPath(path)
+    if not active.is_absolute() or ".." in active.parts or "\x00" in path:
+        raise ValueError("Use a canonical absolute active_path or '*' for all roots")
+    matches = (root for root in roots if active.is_relative_to(root))
+    root = max(matches, key=len, default="")
+    if not root:
+        raise ValueError("active_path is outside the indexed roots")
+    return root
+
+
+def active_repo(db, path):
+    if not path or path == "*":
+        return ""
+    # A legacy snapshot may have no Git observations. Its configured roots,
+    # including empty subdirectories, still define the search boundaries.
+    from .workspace import setting
+
+    tables = {
+        row[0]
+        for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('settings','fc_repo_provenance')"
+        )
+    }
+    roots = setting(db, "roots") if "settings" in tables else None
+    if roots is not None:
+        return active_root(path, roots)
+    # Low-level indexes can be built with index.sync alone.
+    source = "SELECT DISTINCT repo FROM files"
+    if "fc_repo_provenance" in tables:
+        source += " UNION SELECT repo FROM fc_repo_provenance"
+    return active_root(path, (row[0] for row in db.execute(source)))
+
+
+def comparison_request(query):
+    """Recognize a direct command or a project pair with one optional subject."""
+    if _COMPARE_COMMAND.match(query.lstrip()):
+        return True
+    # Both "symbol A vs B" and "A vs B symbol" are short comparisons.
+    # The adjacent names must still resolve to distinct roots in named_roots.
+    words = query.translate(_QUOTES).casefold().split()
+    return len(words) in (3, 4) and any(
+        word in ("vs", "vs.", "versus") for word in words[1:-1]
+    )
+
+
+def named_roots(db, query, *, comparison=False, require_pair=False):
     """Only unambiguous directory names in prose are repository hints."""
     query = query.strip().casefold()
     if not any(ch.isspace() for ch in query):
@@ -98,12 +152,45 @@ def named_roots(db, query):
         if len(name) > 1:
             names[name] = root if name not in names else None
     hints = []
+    # Keep offsets intact so adjacent names can use different quote styles.
+    plain = query.translate(_QUOTES) if comparison else query
+    previous = None
     for token in re.finditer(r"[\w.-]+", query):
         word = token[0].strip(".")
         root = names.get(word)
+        if not root:
+            continue
+        # "compare prices" stays local. In "compare prices in shop vs cart"
+        # two unambiguous directory names explicitly form a comparison pair.
+        if comparison:
+            if (
+                previous
+                and previous[0] != root
+                and re.fullmatch(
+                    r"\s+(?:and|with|vs\.?|versus|и|с)\s+(?:(?:repo(?:sitory)?|репозитори\w*)\s+)?",
+                    plain[previous[1] : token.start()],
+                )
+            ):
+                hints.extend((previous[0], root))
+            elif (
+                _COMPARE_COMMAND.match(query)
+                and re.search(r"\b(?:with|vs\.?|versus|с)\s+$", plain[: token.start()])
+                and not plain[token.end() :].strip(" ?.!")
+            ):
+                # The client-supplied root supplies the other side.
+                hints.append(root)
+        previous = root, token.end()
+        if require_pair:
+            # With an active file a quoted name or a hyphen alone can
+            # describe a value. Accept a standalone explicit repo label.
+            if re.search(
+                r"\b(?:repo(?:sitory)?|репозитори\w*)\s+$", plain[: token.start()]
+            ):
+                hints.append(root)
+            continue
         # A plain noun such as "server" often describes the code. Require
         # a repository marker, a leading label or a distinctive spelling.
-        if root and (
+        if (
             re.search(r"[-_.]", word)
             or token.start() == 0
             or re.search(

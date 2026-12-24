@@ -1,15 +1,29 @@
 """Optional local Russian-to-English query expansion with Marian ONNX."""
 
 import json
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
+from weakref import proxy
 
 _RUSSIAN = re.compile(r"[а-яё]{2,}", re.IGNORECASE)
+_LOAD_LOCK = Lock()
+
+
+def _translation_threads():
+    value = os.getenv("GREPHOPPER_TRANSLATE_THREADS", "").strip()
+    if not value:
+        return 4
+    if not re.fullmatch(r"[0-9]{1,2}", value) or not 1 <= int(value) <= 64:
+        raise ValueError("GREPHOPPER_TRANSLATE_THREADS must be an integer from 1 to 64")
+    return int(value)
 
 
 class RussianTranslator:
-    def __init__(self, directory):
+    def __init__(self, directory, *, _threads=None):
+        threads = _translation_threads() if _threads is None else _threads
         import onnxruntime as ort
         from sentencepiece import SentencePieceProcessor
 
@@ -23,7 +37,7 @@ class RussianTranslator:
         self.end = config["eos_token_id"]
         self.unknown = self.vocab["<unk>"]
         options = ort.SessionOptions()
-        options.intra_op_num_threads = 2
+        options.intra_op_num_threads = threads
         options.log_severity_level = 3
         self.encoder = ort.InferenceSession(
             str(root / "encoder_model_quantized.onnx"),
@@ -35,9 +49,17 @@ class RussianTranslator:
             options,
             providers=["CPUExecutionProvider"],
         )
+        # A late result belongs to this model even if another has replaced it.
+        # A weak proxy avoids a cycle between the cache and the ONNX sessions.
+        model = proxy(self)
+        self._cached_translate = lru_cache(maxsize=256)(
+            lambda query: model._translate(query)
+        )
 
-    @lru_cache(maxsize=256)
     def translate(self, query):
+        return self._cached_translate(query)
+
+    def _translate(self, query):
         import numpy as np
 
         words = self.source.encode(query, out_type=str)
@@ -77,11 +99,15 @@ class RussianTranslator:
 
 
 @lru_cache(maxsize=1)
-def _load(directory):
-    return RussianTranslator(directory)
+def _load(directory, threads):
+    return RussianTranslator(directory, _threads=threads)
 
 
 def expand(query, directory):
     if not directory or len(query) > 500 or len(_RUSSIAN.findall(query)) < 3:
         return ""
-    return _load(directory).translate(query)
+    # lru_cache permits concurrent misses. Avoid loading several large ONNX
+    # sessions at startup without serializing subsequent translations.
+    with _LOAD_LOCK:
+        translator = _load(directory, _translation_threads())
+    return translator.translate(query)

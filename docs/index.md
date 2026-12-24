@@ -18,6 +18,8 @@ When a path matches a built-in filter, a failed `read` names the current rule. F
 
 Working tree queries in CLI, MCP and HTTP return `provenance` from the same SQLite snapshot as the code. Each refresh samples Git before and after the inventory and checks file stamps again. If it detects a concurrent change, it retries once. A second mismatch aborts the refresh and preserves the previous snapshot. Branch switches or commits can update provenance even when `changed=0`. CLI `--snapshot` retains the stored values. Older databases report `source="unknown"` until refreshed.
 
+Each pass checks up to four roots in parallel. SQLite writes stay on the calling thread. Changes made after a root's final check can appear on the next refresh.
+
 For a Git worktree, `branch` and `head` identify the checked-out branch and full base commit. A detached checkout has a null branch. A branch without a first commit has a null head. A plain directory has `source="directory"` and null Git fields. A failed Git observation can return `source="unknown"` with a reason. A null `dirty` value means the state is unavailable.
 
 - `dirty` describes the configured root, including staged changes, deletions and nonignored untracked paths, even outside the index extension list. Changes inside submodules require separate roots. External clean and process filters are disabled during inspection, so the result can differ from a Git client using those filters.

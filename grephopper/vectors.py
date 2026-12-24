@@ -1,8 +1,12 @@
 """Local multilingual E5 inference. No network or model downloads at query time."""
 
 import hashlib
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
+
+_E5_LOAD_LOCK = Lock()
 
 
 class LocalE5:
@@ -30,6 +34,8 @@ class LocalE5:
         self.session = ort.InferenceSession(
             str(model), options, providers=["CPUExecutionProvider"]
         )
+        self._queries = OrderedDict()
+        self._query_lock = Lock()
 
     def _encode(self, texts, prefix):
         import numpy as np
@@ -54,12 +60,43 @@ class LocalE5:
         return self._encode(texts, "passage: ")
 
     def embed_query(self, texts):
-        return self._encode(texts, "query: ")
+        if (
+            not isinstance(texts, (list, tuple))
+            or not 1 <= len(texts) <= 2
+            or any(len(text) > 8192 for text in texts)
+        ):
+            return self._encode(texts, "query: ")
+
+        # Padding depends on the full batch. Separate digests preserve order
+        # and boundaries without retaining the question or its translation.
+        batch = tuple(texts)
+        key = tuple(hashlib.sha256(text.encode()).digest() for text in batch)
+        with self._query_lock:
+            vectors = self._queries.get(key)
+            if vectors is not None:
+                self._queries.move_to_end(key)
+        if vectors is None:
+            vectors = self._encode(batch, "query: ")
+            with self._query_lock:
+                self._queries[key] = vectors
+                if len(self._queries) > 256:
+                    self._queries.popitem(last=False)
+        return [row.copy() for row in vectors]
 
 
 @lru_cache(maxsize=1)
-def local_e5(directory):
+def _load_e5(directory):
     return LocalE5(directory)
+
+
+def local_e5(directory):
+    # lru_cache alone allows multiple sessions to load on concurrent misses.
+    with _E5_LOAD_LOCK:
+        return _load_e5(directory)
+
+
+local_e5.cache_clear = _load_e5.cache_clear
+local_e5.cache_info = _load_e5.cache_info
 
 
 class LocalReranker:

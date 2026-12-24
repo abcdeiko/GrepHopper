@@ -45,6 +45,18 @@ MCP field names use underscores, for example `whole_identifier` and `symbol_id`.
 - `grep` stays literal and case-sensitive. `whole_identifier` checks word boundaries. Follow `next_offset` on the same snapshot with unchanged filters. The default page contains up to 20 lines and the maximum is 50.
 - `read` accepts either `path` or `symbol_id`. It returns inclusive lines, the file digest and `next_start` for continuing. A path defaults to 100 lines. A symbol defaults to its indexed span, capped at 300 lines per request. A missing path can produce suggestions within the selected root. Refresh the index before searching after a parser upgrade.
 
+### Use the active file in a multi-root workspace
+
+For working-copy `search`, `get_context` and `grep`, pass `--active-path /projects/ios/src/Store.swift` or MCP `active_path`. Use a canonical absolute file or directory path. GrepHopper selects the innermost indexed root containing it and rejects paths outside the workspace. Searches use indexed content, so unsaved editor changes stay out of the results.
+
+An explicit `repo` or `repos` takes precedence over the tool's `active_path`. If none is supplied, GrepHopper uses `params._meta["grephopper/activePath"]` for the current MCP call, then falls back to `serve --active-path`. Use `--active-path '*'` or `"active_path": "*"` to search all roots for one call. An explicit `intent=compare` can span roots, as can an automatic comparison naming another repository. Use `repos` to choose the exact comparison set.
+
+When an active file is set, use a direct comparison such as `Compare checkout in mobile vs server` or `Сравни checkout с repo server` to name another project. Both short forms `checkout mobile vs server` and `mobile vs server checkout` work. A question such as `How does connect compare server with client?` stays in the active project. Use `repo` to keep a comparison local if identifiers and project names overlap.
+
+When set, the MCP server default appears in `overview.default_search_root`. On calls using an active path, the JSON-RPC response field `result._meta["grephopper/activeRoot"]` shows the selected root or `"*"` even for empty results. With `diagnostics=true`, parse the JSON in `result.content[0].text` and check `diagnostics.scope` for the search scope. For explicit multi-root comparisons, check the keys in `diagnostics.repositories`. A small `get_context` budget may leave no room for diagnostics.
+
+This option controls retrieval only. Clients can still access other configured roots. Omit it for Git revisions and tracked projects. See the [CLI and MCP examples](usage.md#active-path).
+
 ## Search intent and diagnostics
 
 `intent` defaults to `auto`. Use `definition` for exact declarations, `usages` for indexed callers and references, `tests` for test sources, `behavior` to look for an operation or `compare` to interleave independent searches per repository. Prefer an exact name when requesting usages. Bare names may match several implementations. A call site is evidence of a name in use, and its runtime target can remain ambiguous.
@@ -57,7 +69,61 @@ For questions such as `POST /v2/labels`, GrepHopper checks the HTTP method and r
 
 By default `search` returns a list. With `diagnostics=true` it returns `hits`, `diagnostics` and `limitations`. Inspect the lexical rank, final rank, score and number of earlier results from the same file. A missing lexical rank is possible for candidates from other sources. Counts refer to the bounded candidate pools. With diagnostics enabled, `get_context` includes retrieval information and identifies the symbol and rank for each cited range when space permits. Diagnostics share the context budget with the excerpts.
 
+## Optional search and context settings
+
+All options below are off by default. Existing calls keep their response format and the default context budget of 3000 estimated tokens. Try these commands from the project root using the [retrieval fixtures](../tests/fixtures/retrieval).
+
+```sh
+ROOT=tests/fixtures/retrieval
+./bin/grephopper --root "$ROOT" index --prepare-search
+./bin/grephopper --root "$ROOT" search enqueue_event --intent definition --limit 1 --fast
+./bin/grephopper --root "$ROOT" get_context 'Where does the event queue check delay >= 0?' \
+  --mode explain --behavioral --adaptive --compact --assess
+```
+
+- `index --prepare-search` builds or updates lexical tables during indexing. With SQLite's standard 2,000 KiB page cache, this step temporarily raises the cache target to 8 MiB. The result reports `search_documents` and `vector_cache` with covered and pending counts for each cached provider. An empty array means no cached vectors. Use `warm` to prepare embeddings separately.
+- `search --lexical` and `get_context --lexical` keep text, graph and verified notes. They bypass translation, embeddings and the cross-encoder for this call, including fallback from an ambiguous fast lookup. The next request inherits the server's model settings as usual.
+- `search --fast` with `intent=definition` and `limit=1` can skip ranking and model calls for a single ASCII identifier with one declaration after filtering. Its score reflects the exact name alone. Ambiguous or qualified names, matching verified notes and diagnostics use full ranking.
+- `--behavioral` lets `search` and `get_context` reconsider fifth place for descriptive queries in `auto` or `behavior`. A close match can move up when terms occur near a condition and its outcome, or in both a Go declaration comment and its implementation. The first four search results keep their order.
+- `get_context --adaptive` allows 4500 estimated tokens for descriptions and comparisons. Recognized names, definition lookups and HTTP method/path pairs get 3000. An explicit `budget` always wins.
+
+In `explain` mode, `behavioral` can keep a function whole or prioritize a leading caller and its callee together when both fit. If the excerpts already show an entire dispatcher and one of its two branches, a short function called in the other branch of the same file may appear outside the ranked list. With diagnostics enabled, this excerpt has `role="alternate"`, a score of zero and a null rank. Go declaration comments that contributed to ranking are included only if space remains after packing code.
+
+### Recover compact citations
+
+With `get_context --compact`, `files` stores each distinct combination of `repo`, `path`, `digest` and optional `provenance` in first-citation order. Each `evidence` entry keeps the excerpt, symbol and inclusive coordinates. Its `file` is a zero-based index. The budget applies to this representation, so another excerpt may fit. Both formats count the outer revision or tracked branch metadata towards the budget. A small budget can leave less room for code or fail if the version metadata alone does not fit.
+
+Given the decoded tool payload in `response`, expand citations before passing them to a reader that expects the default format.
+
+```python
+context = response.get("result", response)  # Unwrap a revision or a tracked branch.
+citations = []
+for item in context.get("evidence", []):
+    citation = item.copy()
+    file_index = citation.pop("file")
+    citation.update(context["files"][file_index])
+    citations.append(citation)
+```
+
+### Check a condition in the excerpts
+
+`get_context --assess` checks only visible excerpts for simple comparisons, literals and selected actions. For example, a guard `delay < 0` may flag a question about `delay >= 0`. A named threshold such as `count < MAX_ROWS` must match both identifiers, including case. When multiple recognized guards contain the inverse comparison, the check withholds the pointer.
+
+For a recognized return question such as `Does status return 'empty' when n >= 1?`, the inverse guard must lead directly to the same quoted string in the excerpt. A different early return can support the claim. Ambiguous values, expressions and repeated literals can suppress the warning. The check can miss multiline conditions and cannot establish general control flow. **Every `assessment.status` leaves the claim unverified.** Inspect the cited control flow before answering.
+
+| Status | What to check |
+|---|---|
+| `possible_counterevidence` | Read `evidence[evidence_index]` at `line` and optional `guard_line`. The index starts at zero and file lines start at one. |
+| `missing_condition` | Look for the terms in `missing` outside the selected excerpts or under another spelling. |
+| `no_candidates` | Broaden the query or filters. |
+| `no_excerpt` | Candidates were found. Try a larger budget to fit an excerpt. |
+| `unverified` | The check was inconclusive. Optional `unseen_literals` lists up to two values absent from the excerpts. A function can handle example inputs without spelling them out. |
+
+A small budget can shorten the response, reduce the assessment to `unverified` or omit optional fields entirely.
+
 ## Optional embeddings
+
+The local E5 provider reuses up to 256 recent query batches in memory for the lifetime of the loaded model. A batch key uses a digest for each input in order, including any translation. The cache stores vectors and keys, does not retain the E5 input strings, and is separate from document vectors in SQLite. Translation has its own in-memory text cache.
 
 Set `GREPHOPPER_EMBED_MODEL` to an embedding model you already pulled in Ollama, then run a GrepHopper search. Search works without Ollama when this variable is empty or unset.
 
@@ -76,7 +142,22 @@ Callers using the Python API can supply their own `EmbeddingProvider`. Its `iden
 
 On a fresh checkout, run `./bin/setup-vectors` once. It installs the optional dependencies in a private environment and verifies the pinned [quantized multilingual E5 model](https://huggingface.co/Xenova/multilingual-e5-small) and tokenizer by SHA-256. Use `./bin/grephopper-semantic` instead of the basic launcher for CLI and MCP. The model runs on CPU with a 192-token input limit, masked mean pooling and separate query and passage prefixes. No server is required. The model directory can also be selected via `GREPHOPPER_E5_DIR`, which takes precedence over Ollama.
 
-Use `./bin/grephopper-semantic --root /path/project warm --limit 1000` to build the cache. Repeat while pending remains positive. Warm-up time can be substantial on large repositories. Vectors are searched by an exact linear scan in batches. The hybrid rank combines normalized lexical scores with rank-decayed lexical and cosine matches, exact identifiers, verified notes and one-hop graph neighbors. Tied scores receive the same rank within a candidate list. Scores indicate ordering within one query. They are not calibrated probabilities.
+Use `./bin/grephopper-semantic --root /path/project warm --limit 1000` to build the cache. Repeat while pending remains positive. For smaller scopes, GrepHopper selects matching document IDs before scoring their vectors. Scores are exact within the available vectors for the selected provider and filters. The hybrid rank combines normalized lexical scores with rank-decayed lexical and cosine matches, exact identifiers, verified notes and one-hop graph neighbors. Tied scores receive the same rank within a candidate list. Scores indicate ordering within one query. They are not calibrated probabilities.
+
+### Search while the cache fills
+
+Start a finite background job in your shell and issue a query in the same workspace. Use an existing project path for `ROOT`.
+
+```sh
+ROOT=/path/project
+./bin/grephopper-semantic --root "$ROOT" index --prepare-search
+./bin/grephopper-semantic --root "$ROOT" warm --all --progress &
+warm_pid=$!
+./bin/grephopper-semantic --root "$ROOT" search 'restore a session' --lexical
+wait "$warm_pid"
+```
+
+`--all` covers the number of missing vectors observed in the first batch. Use `--limit N` instead to bound the number of new vectors. With either `--all` or `--progress`, the command releases the workspace lock after each batch of up to 32 vectors. Other clients can wait for the initial refresh or a batch. `--progress` writes counts to stderr and keeps a single final JSON object on stdout. If another client updates the index during this job, inspect `pending` at the end and run another pass if needed.
 
 
 ## Retrieval changes in 0.2
@@ -84,7 +165,7 @@ Use `./bin/grephopper-semantic --root /path/project warm --limit 1000` to build 
 - Use `search 'InvoiceController.submit()'` or `search 'InvoiceController::submit'` to distinguish methods with the same name. When the indexed declaration ranges indicate nesting, results include `qualified_name`. This is a source-range heuristic. It cannot resolve all inherited, extended or dynamically dispatched methods.
 - Named declarations receive more lexical weight than unstructured source chunks. Literal lookup with `grep` remains useful for constants, punctuation and exact text. Embeddings include inferred enclosing names.
 - A verified note returned in `get_context` includes a `lookup` object with the `memory_detail` tool name and arguments. Use it to inspect original sources and historical citations.
-- SQLite records files affected by source, symbol or generated annotation changes. The next search rebuilds postings, inferred scopes and vector entries for those files. Moving or renaming a parent can change every nested symbol. Other files retain cached vectors. An indexer that rewrites many unchanged symbols can invalidate additional files.
+- SQLite records files affected by source, symbol or generated annotation changes. The next search recomputes terms and inferred scopes for these files. For symbols that remain in place, it writes only new or changed weights and removes obsolete terms. Deletions and moves remove the previous postings. The affected files lose cached vectors even when a term survives, since changing a parent can affect every nested symbol. Other files retain cached vectors. An indexer that rewrites many unchanged symbols can invalidate additional files.
 - The first search or warm-up after upgrading from 0.1 rebuilds the derived search tables and clears old vectors because the indexed fields changed. Run `warm` until pending reaches zero for full vector coverage. Existing notes and source indexes are retained. Use separate databases if running 0.1 and 0.2 side by side.
 
 ## Local Russian query expansion
@@ -105,9 +186,11 @@ With several distinct concepts, the lexical stage checks whether the translation
 
 Translated descriptions use a common window of 40 candidates per list for short result sets, so asking for more hits does not change the starting points for graph expansion. The window grows when more than 40 hits are requested. Tests receive less weight for translated behavior questions unless requested. When there is enough production code evidence, a narrow spread among the first 40 cosine scores reduces the weight of the semantic ranking. The search also favors matching methods over enclosing types unless the question names the type of declaration. These adjustments use the existing document vectors. They are skipped for exact targets, explicit source categories, comparisons, other context modes, other embedding providers and requests using the cross-encoder. No index rebuild or additional model is required.
 
+Set `GREPHOPPER_TRANSLATE_THREADS` to an integer from 1 to 64 to tune Marian's ONNX CPU threads per operation. The default is 4. Set it in the server environment before starting MCP.
+
 ## Experimental cross-encoder
 
-The optional CPU cross-encoder scores the first 24 candidates and preserves exact identifier precedence. This run mode is useful for comparisons. On the Go and JavaScript set it tied E5 on top-five hits, ranked correct results lower overall and added substantial latency.
+The optional CPU cross-encoder scores the first 24 candidates and preserves exact identifier precedence. On a local set of 24 Go and JavaScript questions, adding the cross-encoder to E5 reduced top-five hits from 13 to 11 and added substantial latency. Both runs used E5 without translation. Measure both profiles on your own questions before enabling it.
 
 ```sh
 ./bin/setup-reranker
@@ -116,6 +199,23 @@ GREPHOPPER_RERANK_DIR="$PWD/.grephopper/reranker" \
 ```
 
 The pinned quantized model uses ONNX Runtime. [Model and license](https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1)
+
+## Retrieval regression checks
+
+The [CI workflow](../.github/workflows/retrieval.yml) runs the native profile with Python 3.11. From the project root, leave both model variables unset for the same check. The model test is skipped if either path is missing. An invalid configured directory fails the test.
+
+```sh
+PYTHONHASHSEED=0 python3 -B -m unittest -v tests.test_retrieval_eval
+```
+
+To run both profiles, use Python with the `vectors` and `translation` extras installed. Set both paths to local model directories. [The test module](../tests/test_retrieval_eval.py) gives the exact command for the environment and weights created by `./bin/setup-translation`.
+
+```sh
+GREPHOPPER_E5_DIR=/path/to/e5 GREPHOPPER_TRANSLATE_DIR=/path/to/translate \
+  python3 -B -m unittest -v tests.test_retrieval_eval
+```
+
+The fixed Russian and English questions cover one small Python file and one small TypeScript file. Hit@5 and MRR@5 track the primary function. Recall@5 and full@3000 also require a related function where specified. The suite checks citation text, ranges and digests, and expects a warning with the relevant source for misleading premises. Use a separate representative corpus to measure latency, retrieval quality on other projects or the effect of `behavioral`.
 
 ## Evidence in 0.3
 

@@ -1,5 +1,11 @@
+import gc
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
+from types import SimpleNamespace
 from unittest.mock import patch
+from weakref import ref
 
 from grephopper import search, translation, workspace
 
@@ -23,6 +29,139 @@ def test_en_and_identifier_queries_skip_translation():
         assert not translation.expand("Find a purchase", "/unused")
         assert not translation.expand("restorePurchases()", "/unused")
         assert not translation.expand("ПолучитьЗаказ", "/unused")
+
+
+def test_thread_setting_is_validated_only_for_translation(monkeypatch):
+    import pytest
+
+    russian = "Как работает поиск?"
+    with patch.object(translation, "_load", side_effect=AssertionError):
+        for invalid in ("0", "-1", "65", "1.5", "four", "1_2", "1" * 5000):
+            monkeypatch.setenv("GREPHOPPER_TRANSLATE_THREADS", invalid)
+            assert translation.expand(russian, "") == ""
+            assert translation.expand("Find a purchase", "/unused") == ""
+            with pytest.raises(ValueError, match="GREPHOPPER_TRANSLATE_THREADS"):
+                translation.expand(russian, "/unused")
+
+
+def _fake_marian(tmp_path, monkeypatch):
+    sessions = []
+
+    def session(path, options, providers):
+        assert providers == ["CPUExecutionProvider"]
+        sessions.append(options.intra_op_num_threads)
+        return options.intra_op_num_threads
+
+    monkeypatch.setitem(
+        sys.modules,
+        "onnxruntime",
+        SimpleNamespace(SessionOptions=SimpleNamespace, InferenceSession=session),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sentencepiece",
+        SimpleNamespace(SentencePieceProcessor=SimpleNamespace),
+    )
+    (tmp_path / "vocab.json").write_text('{"<unk>": 1}')
+    (tmp_path / "config.json").write_text(
+        '{"decoder_start_token_id": 2, "eos_token_id": 0}'
+    )
+    return sessions
+
+
+def test_marian_threads_apply_to_both_sessions_and_reset_caches(tmp_path, monkeypatch):
+    sessions = _fake_marian(tmp_path, monkeypatch)
+    calls = []
+
+    def translate(self, query):
+        calls.append(query)
+        return f"{self.encoder}/{self.decoder}"
+
+    monkeypatch.setattr(translation.RussianTranslator, "_translate", translate)
+    monkeypatch.delenv("GREPHOPPER_TRANSLATE_THREADS", raising=False)
+    question = "Как работает поиск?"
+    translation._load.cache_clear()
+    try:
+        assert translation.expand(question, tmp_path) == "4/4"
+        for value in ("", " 4 "):
+            monkeypatch.setenv("GREPHOPPER_TRANSLATE_THREADS", value)
+            assert translation.expand(question, tmp_path) == "4/4"
+        assert calls == [question]
+        monkeypatch.setenv("GREPHOPPER_TRANSLATE_THREADS", "2")
+        assert translation.expand(question, tmp_path) == "2/2"
+        assert calls == [question, question]
+        assert sessions == [4, 4, 2, 2]
+    finally:
+        translation._load.cache_clear()
+
+
+def test_late_translation_does_not_retain_evicted_model(tmp_path, monkeypatch):
+    _fake_marian(tmp_path, monkeypatch)
+    started = Event()
+    resume = Event()
+    models = []
+    question = "Как работает поиск?"
+
+    def translate(self, query):
+        models.append(ref(self))
+        if self.encoder == 4:
+            started.set()
+            assert resume.wait(timeout=10)
+        return str(self.encoder)
+
+    monkeypatch.setattr(translation.RussianTranslator, "_translate", translate)
+    monkeypatch.delenv("GREPHOPPER_TRANSLATE_THREADS", raising=False)
+    translation._load.cache_clear()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(translation.expand, question, tmp_path)
+            try:
+                assert started.wait(timeout=10)
+                monkeypatch.setenv("GREPHOPPER_TRANSLATE_THREADS", "2")
+                assert translation.expand(question, tmp_path) == "2"
+            finally:
+                resume.set()
+            assert first.result(timeout=10) == "4"
+        gc.collect()
+        assert models[0]() is None
+        assert models[1]() is not None
+        assert translation.expand(question, tmp_path) == "2"
+        assert len(models) == 2
+    finally:
+        translation._load.cache_clear()
+
+
+def test_concurrent_first_requests_share_marian_sessions(monkeypatch):
+    start = Barrier(4, timeout=10)
+    queries = Barrier(4, timeout=10)
+    loads = []
+    duplicate = Event()
+
+    class Translator:
+        def __init__(self, path, *, _threads):
+            loads.append(path)
+            if len(loads) > 1:
+                duplicate.set()
+            # Simulate the constructor releasing the GIL during model loading.
+            duplicate.wait(timeout=0.1)
+
+        def translate(self, query):
+            queries.wait()
+            return query
+
+    def run(i):
+        start.wait()
+        return translation.expand(f"Как работает поиск {i}?", "/model")
+
+    monkeypatch.setattr(translation, "RussianTranslator", Translator)
+    monkeypatch.delenv("GREPHOPPER_TRANSLATE_THREADS", raising=False)
+    translation._load.cache_clear()
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert len(set(pool.map(run, range(4)))) == 4
+        assert loads == ["/model"]
+    finally:
+        translation._load.cache_clear()
 
 
 def test_joined_verbs_supplement_literal_terms_without_changing_the_index():

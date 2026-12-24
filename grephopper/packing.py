@@ -8,17 +8,24 @@ from collections import Counter, deque
 from . import go_symbols, index
 
 _CONDITION = re.compile(r"\b(?:if|elif|else|except|case|match|switch|catch)\b|=>")
+_SETTER = re.compile(r"set(?:[A-Z_]\w*)?")
 _OUTCOME = re.compile(
     r"\b(?:return|yield|raise|throw|break|continue)\b|^\s*(?:Ok|Err|Some)\s*\("
     r"|^\s*[\w.]+\s*=(?![=>])"
 )
 
 
-def _masked(body, path):
+def _masked(body, path, *, keep_literals=False):
     if path.endswith(".rs"):
         return index._rust_code(body)
     mask = go_symbols.MASK if path.endswith(".go") else index._MASK
-    return mask.sub(lambda m: "\n" * m[0].count("\n") + " ", body)
+
+    def replace(match):
+        if keep_literals and not match[0].startswith("/"):
+            return match[0]
+        return "\n" * match[0].count("\n") + " "
+
+    return mask.sub(replace, body)
 
 
 def _python_sites(lines, path):
@@ -37,6 +44,12 @@ def _python_sites(lines, path):
 
 
 _GO_RECEIVER = re.compile(r"\s*func\s*\(\s*(\w+)\s+\*?\s*(\w+)")
+
+# A name may have several graph destinations even within the same repository.
+# Filter by file only *after* verifying that the destination is unambiguous.
+UNIQUE_CALLEES = """SELECT min(d.id) FROM edges e JOIN retrieval_docs d ON d.id=e.dst
+    WHERE e.src=? AND lower(e.kind)='calls' AND e.confidence>=0.6
+    AND d.repo=? GROUP BY d.name HAVING count(DISTINCT d.id)=1"""
 
 
 def _go_call(code, name, declaration):
@@ -102,7 +115,7 @@ def call_site(lines, caller, name, *, cache=None, together=False, declaration=No
     return first, start + code.count("\n", 0, pos)
 
 
-def _markers(lines, start, end, path):
+def _markers(lines, start, end, path, *, setters=False):
     body = "\n".join(lines[start - 1 : end])
     guards, outcomes = set(), {}
     if path.endswith(".py"):
@@ -123,6 +136,12 @@ def _markers(lines, start, end, path):
                     ast.Break,
                     ast.Continue,
                 ),
+            ) or (
+                setters
+                and isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and _SETTER.fullmatch(node.value.func.attr)
             ):
                 outcomes[start + node.end_lineno - 1] = start + node.lineno - 1
     else:
@@ -130,7 +149,9 @@ def _markers(lines, start, end, path):
         for i, line in enumerate(code.split("\n"), start):
             if _CONDITION.search(line):
                 guards.add(i)
-            if _OUTCOME.search(line):
+            if _OUTCOME.search(line) or (
+                setters and re.match(r"\s*[\w.]+\." + _SETTER.pattern + r"\s*\(", line)
+            ):
                 outcomes[i] = i
     return guards, outcomes
 

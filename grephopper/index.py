@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 from bisect import bisect_left, bisect_right
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
@@ -252,11 +253,68 @@ def _inventory(db, roots, candidates):
     return changes, old, skipped, reparse
 
 
+@contextmanager
+def _capture_roots(roots):
+    if len(roots) == 1:
+        yield [(roots[0], git_context.capture(roots[0]))]
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Keep root order and join the workers even if verification stops early.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        yield zip(roots, pool.map(git_context.capture, roots), strict=True)
+
+
+def _checkout_files(root):
+    base = Path(root)
+    for parent in (base, *base.parents):
+        entry = parent / ".git"
+        try:
+            mode = entry.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return
+        if stat.S_ISDIR(mode):
+            gitdir = entry
+        else:
+            # Let Git resolve a linked worktree. Never parse a checkout's gitfile.
+            yield entry
+            try:
+                raw = git_context._git(root, "rev-parse", "--absolute-git-dir")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return
+            gitdir = Path(os.fsdecode(raw.removesuffix(b"\n")))
+            if not gitdir.is_absolute():
+                return
+        yield gitdir / "HEAD"
+        yield gitdir / "index"
+        # A soft reset moves the branch without rewriting a symbolic HEAD.
+        yield gitdir / "logs/HEAD"
+        return
+
+
+def _checkout_stamps(files):
+    for path in files:
+        try:
+            st = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            yield path, None  # Detect creation of an unborn worktree's index.
+        except OSError:
+            continue  # Unavailable metadata must not invalidate a Git snapshot.
+        else:
+            yield (
+                path,
+                (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns),
+            )
+
+
 def _local_inventory(db, roots):
-    # Git is outside the database lock. Verify both the checkout and the
-    # actual files: an already modified file can change without a status delta.
+    # Verify both the checkout and the actual files: an already modified file
+    # can change without a status delta.
     for _ in range(2):
-        snapshots = {root: git_context.capture(root) for root in roots}
+        with _capture_roots(roots) as captures:
+            snapshots = dict(captures)
         paths = {
             root: [p for p in sorted(snap.paths) if eligible(Path(p))]
             for root, snap in snapshots.items()
@@ -270,12 +328,26 @@ def _local_inventory(db, roots):
                     stamps[root, rel] = stamp
                 yield rel, stamp, read
 
+        # A late switch can add files or change the branch without modifying
+        # any previously known path. Watch Git's own files across the wait.
+        markers = {}
+        if len(roots) > 1:
+            files = (path for root in paths for path in _checkout_files(root))
+            markers = dict(_checkout_stamps(files))
         result = _inventory(db, roots, {root: scan(root) for root in roots})
-        if all(
-            stamps[root, rel] == stamp
-            for root, names in paths.items()
-            for rel, stamp, _read in _disk_files(root, names)
-        ) and all(git_context.capture(root) == snapshots[root] for root in roots):
+        with _capture_roots(roots) as captures:
+            stable = all(snap == snapshots[root] for root, snap in captures)
+        # A checkout can change a file in a fast root while we still wait
+        # for another root's final Git status. Check stamps after joining.
+        if (
+            stable
+            and all(
+                stamps[root, rel] == stamp
+                for root, names in paths.items()
+                for rel, stamp, _read in _disk_files(root, names)
+            )
+            and all(markers[path] == stamp for path, stamp in _checkout_stamps(markers))
+        ):
             return result, snapshots
         # Only fc_stat has been updated so far. Discard its new fingerprints
         # before retrying or an outdated body could look up to date.
