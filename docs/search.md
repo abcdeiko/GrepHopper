@@ -2,7 +2,11 @@
 
 GrepHopper searches identifiers, paths, symbol summaries, and indexed source. It splits camelCase and snake_case and ranks matches using field weights and inverse document frequency. English and Russian aliases cover common development and product terms. Graph relationships bring in relevant neighboring symbols. One file receives a smaller ranking advantage after it has appeared in the results.
 
-Russian descriptions work without an installed model. Query expansion recognizes inflections and phrases such as `резервная копия` and `часовой пояс`. For questions with several distinct concepts, GrepHopper checks up to 300 lexical candidates for matches in declarations and called names before graph expansion. Repeating a synonym does not count as another concept. A recognized leading repository label such as `mobile-client` selects the preferred scope and stays out of the ranking query. Use `repo` for strict isolation.
+In `auto` and `behavior` searches, English descriptions with at least three distinct search terms and no recognized identifier get an additional score for word coverage. For a five-result search GrepHopper checks up to 100 lexical candidates before expanding graph links. A short implementation matching several words can outrank a large class matching one rare word. Related terms together contribute at most one extra word to coverage. Phrases such as `logs in` can also match joined names such as `login`.
+
+Russian descriptions work without an installed model. Query expansion recognizes inflections, phrases such as `по умолчанию` and technical terms. For example, `поток` can refer to a thread or a data stream. With several distinct concepts GrepHopper checks up to 300 lexical candidates for matches in declarations and called names before graph expansion. Repeating a synonym does not count as another concept.
+
+Multiword questions normally favor implementation code over tests and documentation. Ask explicitly for tests, examples or documentation to include them at their usual weight. Use `source` to restrict the search to one source type. A recognized leading repository label such as `mobile-client` selects the preferred scope and stays out of the ranking query. Use `repo` for strict isolation.
 
 For long Swift, Kotlin, Go and Rust symbols, explain mode favors excerpts that show a condition followed by distinct relevant method calls together. The normal excerpt size and token budget still apply. These search and excerpt changes work on existing indexes.
 
@@ -44,6 +48,10 @@ MCP field names use underscores, for example `whole_identifier` and `symbol_id`.
 ## Search intent and diagnostics
 
 `intent` defaults to `auto`. Use `definition` for exact declarations, `usages` for indexed callers and references, `tests` for test sources, `behavior` to look for an operation or `compare` to interleave independent searches per repository. Prefer an exact name when requesting usages. Bare names may match several implementations. A call site is evidence of a name in use, and its runtime target can remain ambiguous.
+
+In `auto` mode, a single qualified name near the start of a question such as `How does Store.Put handle duplicates?` can promote its declaration. For Go, `Store.Put` can match a method on a value or pointer receiver. A package qualifier applies to free functions. When a receiver and a package share a name, both declarations can match. Use `path_glob` or `language` to narrow the results.
+
+For questions about callers, use `usages` and the target name. Qualified Go lookups check the declaration at the end of each indexed call or reference. A filter such as `source=tests` selects caller files. An ambiguous call can be missing if the graph could not link it to a declaration. Search for the bare name to include unresolved references.
 
 For questions such as `POST /v2/labels`, GrepHopper checks the HTTP method and route together. It recognizes common literal request calls, adjacent method and path properties, and simple path parameters. Dynamically assembled requests may be absent. Use literal `grep` for unrestricted text matches.
 
@@ -90,6 +98,12 @@ GREPHOPPER_TRANSLATE_DIR="$PWD/.grephopper/translate" \
 ```
 
 For MCP, put `GREPHOPPER_TRANSLATE_DIR` in the environment of the server command using an absolute path. A context result may include `query_translation`. Examine it when the question relies on an unfamiliar identifier, domain term or negation. Translation applies to short questions with at least three Russian words. Its greedy decoder limits source and output length. An identical question in a long-lived process can reuse the local translation. Retained query terms supplement the translation when it changes identifiers or wording. [Model and license](https://huggingface.co/Helsinki-NLP/opus-mt-ru-en) · [ONNX conversion](https://huggingface.co/Xenova/opus-mt-ru-en)
+
+For ordinary searches and `get_context` in `explain` mode, local E5 can use additional clues when Marian returns a translation. It first checks up to 40 lexical matches in the requested scope. To reinforce a translated clue, functions or methods from at least two files in a single repository must account for at least half the production code matches. When the sample includes tests or documentation, no single file may account for half or more of those functions and methods in that repository. This limits the influence of repeated terms in one file and its tests. Descriptions made up of literal English terms keep their usual ranking even when the question opens in Russian.
+
+With several distinct concepts, the lexical stage checks whether the translation and the Russian vocabulary agree with the function name, its owner or the opening of its summary. The encoder can receive up to five missing vocabulary words supported by the first five lexical hits within the requested scope. These hints only affect the English vector input. The original translation remains available in `query_translation`. When the question already supplies literal English terms alongside several concepts, those terms retain priority over inferred synonyms.
+
+Translated descriptions use a common window of 40 candidates per list for short result sets, so asking for more hits does not change the starting points for graph expansion. The window grows when more than 40 hits are requested. Tests receive less weight for translated behavior questions unless requested. When there is enough production code evidence, a narrow spread among the first 40 cosine scores reduces the weight of the semantic ranking. The search also favors matching methods over enclosing types unless the question names the type of declaration. These adjustments use the existing document vectors. They are skipped for exact targets, explicit source categories, comparisons, other context modes, other embedding providers and requests using the cross-encoder. No index rebuild or additional model is required.
 
 ## Experimental cross-encoder
 

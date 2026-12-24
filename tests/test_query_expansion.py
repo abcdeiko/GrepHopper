@@ -25,6 +25,21 @@ def test_en_and_identifier_queries_skip_translation():
         assert not translation.expand("ПолучитьЗаказ", "/unused")
 
 
+def test_joined_verbs_supplement_literal_terms_without_changing_the_index():
+    for phrase, target in (
+        ("logs in", "login"),
+        ("logging out", "logout"),
+        ("sets up", "setup"),
+        ("falls back", "fallback"),
+        ("calls back", "callback"),
+    ):
+        terms = search._query_terms(phrase)
+        assert 0 < terms[target] < 1
+        assert target not in search._terms(phrase)
+        assert search._query_terms(f"{phrase} {target}")[target] == 1
+    assert "login" not in search._query_terms("log errors in a file")
+
+
 def test_inflections_and_phrases_expand_only_on_the_query_side():
     for phrase in ("резервная копия", "резервной копии", "резервным копированием"):
         assert "backup" in search._query_terms(phrase)
@@ -62,7 +77,21 @@ def test_description_groups_do_not_count_repeated_synonyms_or_lose_literals():
     assert 0 < mixed["list"] < search._query_terms("список")["list"]
 
 
-def test_multiple_clues_rescue_the_called_action_before_top_k(tmp_path, monkeypatch):
+def test_past_tense_and_reflexive_endings_only_expand_russian_queries():
+    for form in ("завершил", "завершился", "завершилась", "завершились"):
+        assert "finish" in search._query_terms(form)
+    assert "record" in search._query_terms("запись")
+    assert "thread" not in search._terms("поток")
+    assert search._query_terms("thread") == {"thread": 1.0}
+    assert {"stream", "reader", "thread"} <= search._query_terms("потоками").keys()
+
+
+def test_inflected_technical_terms_and_default_phrase():
+    terms = search._query_terms("Где разбираются заголовки по умолчанию?")
+    assert {"pars", "header", "default"} <= terms.keys()
+
+
+def _disable_models(monkeypatch):
     for name in (
         "GREPHOPPER_TRANSLATE_DIR",
         "GREPHOPPER_RERANK_DIR",
@@ -70,6 +99,31 @@ def test_multiple_clues_rescue_the_called_action_before_top_k(tmp_path, monkeypa
         "GREPHOPPER_EMBED_MODEL",
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+def test_russian_context_distinguishes_threads_from_streams(tmp_path, monkeypatch):
+    _disable_models(monkeypatch)
+    root = tmp_path / "worker"
+    root.mkdir()
+    (root / "worker.py").write_text(
+        "def read_stream(reader, buffer):\n    reader.readinto(buffer)\n"
+        "def start_background_thread(worker):\n    worker.start()\n"
+    )
+    db = workspace.connect(tmp_path / "db.sqlite3")
+    try:
+        workspace.refresh(db, [str(root)], "native")
+        launch = search.search(db, "Где запускается фоновый поток?", limit=1)
+        read = search.search(db, "Как из потока читают в буфер?", limit=1)
+        assert launch[0]["name"] == "start_background_thread"
+        assert "thread" in launch[0]["matched_terms"]
+        assert read[0]["name"] == "read_stream"
+        assert "stream" in read[0]["matched_terms"]
+    finally:
+        db.close()
+
+
+def test_multiple_clues_rescue_the_called_action_before_top_k(tmp_path, monkeypatch):
+    _disable_models(monkeypatch)
     root = tmp_path / "device-client"
     root.mkdir()
     # More than a normal five-result search's initial forty candidates.

@@ -15,18 +15,20 @@ from collections.abc import Callable, Collection, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import lru_cache
-from itertools import chain, zip_longest
+from itertools import chain, islice, zip_longest
 from pathlib import PurePosixPath
 from typing import Protocol
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from . import go_symbols
 from .http_matches import http_matches
 from .index import PublishedIndex, RevisionIndex
 from .lines import physical_lines
 from .russian import translations, vocabulary
 from .scope import make_scope, named_roots, source_type, sql_scope
+from .vectors import LocalE5
 
 # Aliases broaden a query. Exact user terms still receive the largest weight.
 _CONCEPTS = (
@@ -164,7 +166,19 @@ _CODE_NAME = re.compile(
 _GO_PACKAGE = re.compile(
     r"\A\ufeff?(?:\s|//[^\n]*\n|(?>/\*[\s\S]*?\*/))*package[ \t]+([^\W\d]\w*)\b"
 )
-_GO_FUNCTION = re.compile(r"\s*func[ \t]+([^\W\d]\w*)[ \t]*[\[(]")
+_GO_FUNCTION = re.compile(
+    r"\s*func\b\s*(?:\(\s*(?:\w+\s+)?(?:\*\s*)?(?P<receiver>[^\W\d]\w*)"
+    r"(?:\s*\[[^\]]+\])?\s*(?:,\s*)?\)\s*)?(?P<name>[^\W\d]\w*)\s*[\[(]"
+)
+_SUPPORTING_SOURCES = re.compile(
+    r"\b(?:tests?|specs?|docs?|documentation|readme|examples?|тест\w*|пример\w*|документаци\w*)\b",
+    re.I,
+)
+_MEMBER_REFERENCE = re.compile(
+    r"\b(?:where|who|calls?|invoke\w*|uses?|replace\w*|before|after|"
+    r"кто|где|вызов\w*|вызвать|вызыва\w*|использ\w*|аналог\w*|замен\w*|после|перед|через)\b",
+    re.I,
+)
 _CYRILLIC = re.compile(r"^[а-я]+$")
 _DOC_SCHEMA_VERSION = "5"
 _RUST_SCOPE_VERSION = "1"
@@ -270,6 +284,8 @@ _ALIASES = tuple(
     for russian, english in _CONCEPTS
 )
 _RUSSIAN = vocabulary(_CONCEPTS, _terms)
+_RUSSIAN_WORDS = vocabulary(_CONCEPTS, str.split)
+_TRANSLATION_WINDOW = 40
 
 
 _BINARY_WIDTH = re.compile(
@@ -277,6 +293,9 @@ _BINARY_WIDTH = re.compile(
 )
 _BYTE_COMPOUND = re.compile(r"\b(одно|двух|трех|четырех|восьми)[\-‐‑–]?байт")
 _BYTE_COUNTS = {"одно": 1, "двух": 2, "трех": 3, "четырех": 4, "восьми": 8}
+_PHRASAL_VERB = re.compile(
+    r"\b([a-zA-Z]{2,40})[\s-]+(in|out|up|down|off|on|back|over)\b", re.I
+)
 
 
 def _binary_terms(query):
@@ -333,6 +352,16 @@ def _query_terms(query: str) -> dict[str, float]:
                 expanded.setdefault(
                     term, weight / 4 if mixed and weight < 0.9 else weight
                 )
+    # Code often joins the words in "logs in", "fall back" or "shut down".
+    # Keep these below literal terms and retain their original components.
+    for verb, particle in _PHRASAL_VERB.findall(query[:8192]):
+        base = _stem(verb)
+        if base in direct:
+            # The index preserves short plurals. Fold "logs" and "sets"
+            # only when forming an additional, joined query term.
+            if len(base) == 4 and base.endswith("s") and not base.endswith("ss"):
+                base = base[:-1]
+            expanded.setdefault(base + particle.lower(), 0.65)
     return dict(list(expanded.items())[:96])
 
 
@@ -384,6 +413,21 @@ def _mentioned_identifiers(query):
         if len(identifiers) == 8:
             break
     return identifiers
+
+
+def _subject_member(query):
+    """Only treat an early, unambiguous owner.member as a question's subject."""
+    text = query[:8192].replace("::", ".")
+    if "." not in text or _SUPPORTING_SOURCES.search(text):
+        return ()
+    names = _mentioned_identifiers(text)
+    if len(names) != 1:
+        return ()
+    owner, name = next(iter(names))
+    prefix = text.partition(f"{owner}.{name}")[0]
+    if not owner or len(prefix.split(None, 3)) > 3 or _MEMBER_REFERENCE.search(prefix):
+        return ()
+    return names
 
 
 _SCHEMA = (
@@ -624,6 +668,24 @@ def _source_lines(db: sqlite3.Connection, repo: str, path: str) -> list[str]:
     return physical_lines(row[0]) if row is not None else []
 
 
+def _go_qualifier(lines, start, name):
+    """A method is qualified by its receiver, a free function by its package."""
+    if not 0 <= start < len(lines):
+        return None
+    declaration = _GO_FUNCTION.match(lines[start])
+    if not declaration:
+        # A receiver can span lines and contain comments. Bound this fallback
+        # even for generated source files with very long lines.
+        header = "\n".join(line[:512] for line in lines[start : start + 8])
+        declaration = _GO_FUNCTION.match(go_symbols.MASK.sub(" ", header))
+    if not declaration or declaration["name"] != name:
+        return None
+    if receiver := declaration["receiver"]:
+        return receiver
+    package = _GO_PACKAGE.match("\n".join(lines[:start]))
+    return package[1] if package else None
+
+
 def _namespace_matches(source_lines, owner, row):
     path = PurePosixPath(row["path"])
     parts = tuple(owner.split("."))
@@ -631,14 +693,7 @@ def _namespace_matches(source_lines, owner, row):
         if len(parts) != 1:
             return False
         lines = source_lines(row["repo"], row["path"])
-        start = row["start"] - 1
-        if not 0 <= start < len(lines):
-            return False
-        declaration = _GO_FUNCTION.match(lines[start])
-        if not declaration or declaration[1] != row["name"]:
-            return False
-        package = _GO_PACKAGE.match("\n".join(lines[:start]))
-        return package is not None and package[1] == owner
+        return _go_qualifier(lines, row["start"] - 1, row["name"]) == owner
     if path.suffix not in {".py", ".pyi"}:
         return False
     package = path.parent.parts
@@ -692,9 +747,11 @@ def _identifier_matches(db, owner, name, scope, args):
         return _source_lines(db, repo, path)
 
     for row in top_level:
-        if row["repo"] not in lexical_repos and _namespace_matches(
-            source_lines, owner, row
-        ):
+        # A Go package and a method receiver are both explicit qualifiers.
+        # Only inferred module paths yield to an enclosing declaration.
+        if row["repo"] in lexical_repos and not row["path"].endswith(".go"):
+            continue
+        if _namespace_matches(source_lines, owner, row):
             yield row["id"], f"{owner}.{name}"
 
 
@@ -962,6 +1019,38 @@ def _fill_query_cache(db, provider, lexical, scope, args, dimensions):
     _cache_vectors(db, provider, batch, dimensions)
 
 
+def _missing_terms(query, translated):
+    """Keep the original spellings of technical senses omitted by Marian."""
+    present = set(_terms(translated))
+    missing = {}
+    for group, _ in translations(_IDENTIFIER.findall(query[:8192]), _RUSSIAN_WORDS):
+        for word in sorted(group):
+            term = _stem(word)
+            if term not in present:
+                missing.setdefault(term, word)
+    return missing
+
+
+def _vector_translation(translated, missing, matched):
+    # Only use vocabulary words supported by the best scoped lexical hits.
+    # Keep both the displayed translation and the number of E5 inputs intact.
+    clues = set(chain.from_iterable(islice(matched.values(), 5)))
+    words = (word for term, word in missing.items() if term in clues)
+    prefix = " ".join(islice(words, 5))
+    return f"{prefix}. {translated}" if prefix else translated
+
+
+def _translation_confidence(vectors):
+    """High E5 cosines alone cannot distinguish a flat neighborhood."""
+    # Measure the best hit's gain over a fixed prefix, relative to the
+    # distance left to a perfect match. Leave small result sets alone.
+    head = list(islice(vectors.values(), _TRANSLATION_WINDOW))
+    if len(head) < _TRANSLATION_WINDOW or head[-1] >= 1:
+        return 1.0
+    gain = (head[0] - head[-1]) / (1 - head[-1])
+    return max(0.5, min(1.0, 5 * gain))
+
+
 def _vector_scores(db, provider, query, lexical, repos, pool, translated=""):
     variants = [query, translated] if translated else [query]
     query_vectors = getattr(provider, "embed_query", provider.embed)(variants)
@@ -1159,23 +1248,44 @@ def _request(db, query, repo, repos, language, path_glob, exclude_glob, source, 
     return scope, hints, intent
 
 
+def _has_refs(db):
+    return (
+        db.execute("SELECT 1 FROM sqlite_master WHERE name='fc_refs'").fetchone()
+        is not None
+    )
+
+
 def _references(db, targets, scope, args, pool):
     """Keep usage sites on their enclosing symbols, even for unresolved calls."""
-    if (
-        not targets
-        or not db.execute("SELECT 1 FROM sqlite_master WHERE name='fc_refs'").fetchone()
-    ):
+    if not targets or not _has_refs(db):
         return {}
+
+    @lru_cache(maxsize=128)
+    def go_qualifier(repo, path, start, name):
+        return _go_qualifier(_source_lines(db, repo, path), start - 1, name)
+
     refs = {}
     for owner, name in targets:
         # A bare name in fc_refs cannot establish which owner's member was used.
         if owner:
             rows = db.execute(
-                f"""SELECT d.id,e.kind FROM edges e JOIN retrieval_docs d ON d.id=e.src
-                    JOIN retrieval_docs t ON t.id=e.dst JOIN retrieval_scopes o ON o.id=t.id
-                    WHERE t.name=? AND o.owner=? AND lower(e.kind) IN ('calls','references')
-                    AND t.repo=d.repo {scope} ORDER BY d.repo,d.path,d.start,d.id LIMIT ?""",
-                (name, owner, *args, pool),
+                f"""SELECT d.id,e.kind,t.repo,t.path,t.start,o.owner
+                    FROM edges e JOIN retrieval_docs d ON d.id=e.src
+                    JOIN retrieval_docs t ON t.id=e.dst LEFT JOIN retrieval_scopes o ON o.id=t.id
+                    WHERE t.name=? AND (o.owner=? OR
+                        (o.owner IS NULL AND t.kind='function'
+                         AND t.path GLOB '*.go' AND d.path GLOB '*.go'))
+                    AND lower(e.kind) IN ('calls','references')
+                    AND t.repo=d.repo {scope} ORDER BY d.repo,d.path,d.start,d.id""",
+                (name, owner, *args),
+            )
+            # Go receivers are outside lexical scopes. Verify the edge target
+            # before applying the limit, even when only test callers are wanted.
+            rows = (
+                r
+                for r in rows
+                if r["owner"] is not None
+                or go_qualifier(r["repo"], r["path"], r["start"], name) == owner
             )
         else:
             rows = db.execute(
@@ -1183,7 +1293,7 @@ def _references(db, targets, scope, args, pool):
                     WHERE r.name=? {scope} ORDER BY d.repo,d.path,d.start,d.id LIMIT ?""",
                 (name, *args, pool),
             )
-        for row in rows:
+        for row in islice(rows, pool):
             if row["kind"].lower() == "calls":
                 refs[row["id"]] = "call"
             else:
@@ -1216,7 +1326,7 @@ def _creation_topic(query, terms):
 
 def _call_terms(db, records):
     calls = defaultdict(list)
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='fc_refs'").fetchone():
+    if _has_refs(db):
         marks = ",".join("?" for _ in records)
         for uid, name in db.execute(
             f"SELECT src,name FROM fc_refs WHERE kind='calls' AND src IN ({marks})",
@@ -1253,45 +1363,186 @@ def _description_groups(query, terms):
     )
 
 
-def _description_candidates(db, scored, matched, terms, groups, pool, query):
-    """Reward coverage of distinct concepts before truncation and graph expansion."""
+def _literal_description(query, terms):
+    """Keep identifier lookups and short keywords on their original scoring path."""
+    if len(query[:8192].split(None, 2)) < 3:
+        return False
+    direct = [t for t, weight in terms.items() if weight == 1]
+    return (
+        len(direct) >= 3
+        and all(t.isascii() for t in direct)
+        and not _mentioned_identifiers(query)
+    )
+
+
+def _word_coverage(row, found, terms):
+    # Postings contain each term once. Even a large family of aliases should
+    # contribute at most one extra word to the breadth of the match.
+    direct = sum(terms[t] == 1 for t in found)
+    related = sum(terms[t] for t in found if terms[t] < 1)
+    return _focused_coverage(row, terms, direct + min(1.0, related))
+
+
+def _focused_coverage(row, terms, score):
+    # Prefer an implementation unless the query asks for the container itself.
+    kind = row["kind"]
+    if kind not in {"function", "method"} and kind not in terms:
+        score *= 0.6
+    # Long containers can collect unrelated matches from different methods.
+    span = max(0, row["end"] - row["start"])
+    return score / (1 + 0.2 * math.log1p(span / 30))
+
+
+def _translated_priority(row, groups, covered, aliases, agreed):
+    """Prefer a focused declaration when synonyms and translation disagree."""
+    if row["kind"] not in {"function", "method"}:
+        return 1
+    parts = tuple(_terms(row["name"]))
+    title = set(parts)
+    owner = set(_terms((row["owner"] or "").rsplit(".", 1)[-1]))
+    subject = title | owner
+    # A common suffix in a type name (e.g. Handler) is weak on its own.
+    if title & aliases and (
+        (title <= aliases and title & agreed)
+        or (owner & agreed and (owner <= aliases or title & owner & aliases))
+    ):
+        strength = min(2, sum(bool(g & subject) for g in covered))
+        # A broad name needs all the other clues. Two named concepts
+        # can identify a more specific helper with partial coverage.
+        return 1 + strength if strength * len(covered) >= len(groups) else 1
+    if len(covered) >= 3:
+        # A compound name can end with the requested object. Rely on that
+        # weaker clue only if translation confirms every query concept.
+        if parts and parts[-1] in agreed and all(g & agreed for g in groups):
+            return 2
+        # The opening sentence often describes the purpose of a helper
+        # whose name alone is ambiguous or was translated incorrectly.
+        lead = set(_terms(row["summary"][:1024].partition(". ")[0]))
+        clues = sum(bool(g & lead) for g in covered)
+        if clues >= 3:
+            return 1.5
+    return 1
+
+
+def _implementation_support(db, scored):
+    """Require independent code matches before reinforcing translated clues."""
+    ids = tuple(islice(scored, _TRANSLATION_WINDOW))
+    if len(ids) < 2:
+        return False
+    marks = ",".join("?" for _ in ids)
+    implementations = defaultdict(Counter)
+    code = 0
+    for repo, path, kind in db.execute(
+        f"SELECT repo,path,kind FROM retrieval_docs WHERE id IN ({marks})", ids
+    ):
+        if source_type(path) == "code":
+            code += 1
+            if kind in {"function", "method"}:
+                implementations[repo][path] += 1
+    # Matches from unrelated projects cannot corroborate one another.
+    # In a mixed set, a single file and its tests can also repeat the
+    # same ambiguous vocabulary. Require support beyond that file.
+    for files in implementations.values():
+        hits = sum(files.values())
+        if len(files) >= 2 and hits * 2 >= code:
+            if code == len(ids) or max(files.values()) * 2 < hits:
+                return True
+    return False
+
+
+def _concept_weight(score, row, covered, explicit, named, prefer_code):
+    if explicit:
+        score *= 1 + sum(g in covered for g in explicit) / len(explicit)
+    if row["name"] in named:
+        score *= 2
+    if row["kind"] not in {"function", "method"} or row["start"] == row["end"]:
+        score *= 0.7
+    if prefer_code and source_type(row["path"]) == "tests":
+        score *= 0.5
+    return score
+
+
+def _coverage_scores(scored, coverage, weight):
+    peak = max(coverage.values(), default=0)
+    if not peak:
+        return {uid: score for uid, (score, _) in scored.items()}
+    return {
+        uid: (1 - weight) * score + weight * coverage[uid] / peak
+        for uid, (score, _) in scored.items()
+    }
+
+
+def _description_candidates(
+    db, query, terms, pool, groups, scored, matched, translated
+):
+    """Reward coverage of distinct clues before truncation and graph expansion."""
     marks = ",".join("?" for _ in scored)
-    calls = _call_terms(db, scored)
-    explicit = [g for g in groups if any(terms.get(t) == 1 for t in g)]
-    named = {name for owner, name in _mentioned_identifiers(query) if not owner}
-    coverage = {}
+    columns = "id,kind,start,end"
+    if groups:
+        # Coverage only needs the union of called names. Read one row per
+        # symbol and keep word boundaries when tokenizing the names together.
+        calls = "NULL"
+        if _has_refs(db):
+            calls = """(SELECT group_concat(r.name, ' ') FROM fc_refs r
+                        WHERE r.src=d.id AND r.kind='calls')"""
+        columns += f",name,path,{calls} AS calls"
+        if translated:
+            columns += ",summary,(SELECT owner FROM retrieval_scopes s WHERE s.id=d.id) AS owner"
+            words = set(_terms(translated)) - _STOP
+            aliases = set().union(*groups)
+            extra, agreed = words - aliases, words & aliases
+        explicit = [g for g in groups if any(terms.get(t) == 1 for t in g)]
+        named = {name for owner, name in _mentioned_identifiers(query) if not owner}
+        prefer_code = not _SUPPORTING_SOURCES.search(query[:8192])
+        weight, reason = 0.75, "Russian description: concept coverage"
+    else:
+        weight, reason = 0.5, "description: word coverage"
+    coverage, original = {}, {}
     for row in db.execute(
-        f"SELECT id,name,kind,path,start,end FROM retrieval_docs WHERE id IN ({marks})",
+        f"SELECT {columns} FROM retrieval_docs d WHERE id IN ({marks})",
         tuple(scored),
     ):
         uid = row["id"]
-        found = set(matched[uid])
-        identifiers = set(_terms(row["name"])).union(*calls[uid])
-        covered = [g for g in groups if g & found]
-        # A match in a declaration or called name is stronger than a path
-        # match. Scale the evidence by breadth, not by repeated synonyms.
-        score = len(covered) * sum(
-            max(terms[t] for t in group & found) * (1 + bool(group & identifiers))
-            for group in covered
-        )
-        if explicit:
-            score *= 1 + sum(g in covered for g in explicit) / len(explicit)
-        if row["name"] in named:
-            score *= 2
-        if row["kind"] not in {"function", "method"} or row["start"] == row["end"]:
-            score *= 0.7
-        if _is_test(row):
-            score *= 0.5
+        if groups:
+            found = set(matched[uid])
+            identifiers = set(_terms(row["name"] + " " + (row["calls"] or "")))
+            covered = [g for g in groups if g & found]
+            # A match in a declaration or called name is stronger than a path
+            # match. Count a group once even if multiple synonyms matched.
+            score = len(covered) * sum(
+                max(terms[t] for t in group & found) * (1 + bool(group & identifiers))
+                for group in covered
+            )
+            if translated:
+                # The document cache is shared with plain E5. Keep its fill
+                # order independent of the translated query's final ranking.
+                original[uid] = _concept_weight(
+                    score, row, covered, explicit, named, prefer_code
+                )
+                # Coverage scales quadratically. Use independent words from
+                # the translation as a fallback without counting synonyms twice.
+                count = len(extra & found)
+                if count >= 2:
+                    score = max(score, count**2)
+                score *= _translated_priority(row, groups, covered, aliases, agreed)
+                score = _focused_coverage(row, terms, score)
+            score = _concept_weight(score, row, covered, explicit, named, prefer_code)
+        else:
+            score = _word_coverage(row, matched[uid], terms)
         coverage[uid] = score
-    peak = max(coverage.values(), default=0)
-    if peak:
-        for uid, value in coverage.items():
-            score, reasons = scored[uid]
-            if value:
-                reasons.append("Russian description: concept coverage")
-            scored[uid] = (0.25 * score + 0.75 * value / peak, reasons)
-    order = sorted(scored, key=lambda uid: -scored[uid][0])[:pool]
-    return {u: scored[u] for u in order}, {u: matched[u] for u in order}
+    scores = _coverage_scores(scored, coverage, weight)
+    order = sorted(scored, key=scores.get, reverse=True)[:pool]
+    seeds = order
+    if original:
+        prior = _coverage_scores(scored, original, weight)
+        seeds = sorted(scored, key=prior.get, reverse=True)[:pool]
+    ranked = {}
+    for uid in order:
+        reasons = scored[uid][1]
+        if coverage[uid]:
+            reasons.append(reason)
+        ranked[uid] = scores[uid], reasons
+    return ranked, {u: matched[u] for u in order}, seeds
 
 
 def _workflow_signals(db, records, topic):
@@ -1323,6 +1574,32 @@ def _workflow_signals(db, records, topic):
     return scores
 
 
+def _translated_implementations(records, scored, missing, terms):
+    """Prefer a specific implementation over the container E5 matched."""
+    for uid, row in records.items():
+        score, reasons = scored[uid]
+        kind = row["kind"]
+        if kind in {"function", "method"}:
+            # A signature or its summary can recover a sense that was lost
+            # in translation. Cap the contribution of alternative spellings.
+            found = missing.keys() & set(_terms(row["summary"][:1024]))
+            if found:
+                scored[uid] = (
+                    score + 0.3 * min(2, len(found)),
+                    [*reasons, "technical terms in declaration"],
+                )
+        elif kind not in terms and kind in {
+            "class",
+            "struct",
+            "interface",
+            "protocol",
+            "trait",
+            "enum",
+            "module",
+        }:
+            scored[uid] = (score * 0.5, [*reasons, "enclosing type or module"])
+
+
 def _retrieve(
     db, query, terms, limit, repos, provider, notes, translated, *, hints, **options
 ):
@@ -1344,7 +1621,12 @@ def _retrieve(
                 provider,
                 _notes(db, terms, part),
                 translated,
-                **{**options, "intent": "behavior", "trace": part_trace},
+                **{
+                    **options,
+                    "intent": "behavior",
+                    "trace": part_trace,
+                    "refine_translation": False,
+                },
             )
             groups.append(local)
             if trace is not None:
@@ -1394,6 +1676,7 @@ def _rank(
     research_names=None,
     intent="auto",
     trace=None,
+    refine_translation=True,
 ):
     prepare_postings(db)
     if intent in {"auto", "behavior", "compare"}:
@@ -1402,22 +1685,16 @@ def _rank(
             if trace is not None:
                 trace.update(strategy="http", candidates=len(routes))
             return routes
-    topic = _creation_topic(query, terms) if intent in {"auto", "behavior"} else set()
+    behavior = intent in {"auto", "behavior"}
+    topic = _creation_topic(query, terms) if behavior else set()
     if topic:
         terms = {**dict.fromkeys(("save", "post", "submit", "commit"), 0.35), **terms}
-    pool = max(40, min(300, limit * 8))
-    groups = _description_groups(query, terms) if intent in {"auto", "behavior"} else []
-    scored, matched = _lexical(db, terms, repos, 300 if groups else pool)
-    if groups and scored:
-        scored, matched = _description_candidates(
-            db, scored, matched, terms, groups, pool, query
-        )
-    lexical_ranks = (
-        {uid: i for i, uid in enumerate(scored, 1)} if trace is not None else {}
-    )
     scope, args = sql_scope(db, repos)
     identifier = query.strip().removesuffix("()").replace("::", ".")
     owner, _, name = identifier.rpartition(".")
+    targets = [(owner, name)] if _CODE_NAME.fullmatch(identifier) else []
+    if intent == "auto" and not targets and not topic and not mentioned:
+        mentioned = _subject_member(query)
     identifiers = {(owner, name): "exact identifier"}
     for pair in mentioned:
         identifiers.setdefault(pair, "mentioned identifier")
@@ -1426,7 +1703,50 @@ def _rank(
         for (owner, name), reason in identifiers.items()
         for symbol_id, qualified in _identifier_matches(db, owner, name, scope, args)
     ]
-    targets = [(owner, name)] if _CODE_NAME.fullmatch(identifier) else []
+    rerank_dir = os.environ.get("GREPHOPPER_RERANK_DIR")
+    groups = _description_groups(query, terms) if behavior else []
+    literal = behavior and not groups and _literal_description(query, terms)
+    translated_search = (
+        bool(translated)
+        and refine_translation
+        and behavior
+        # A Russian question can contain only English content words. Leave
+        # its wider literal retrieval and shared cache priorities intact.
+        and not literal
+        and isinstance(provider, LocalE5)
+        and not rerank_dir
+        and not (targets or anchors or topic)
+        and not (repos and repos.source)
+        and not _SUPPORTING_SOURCES.search(query[:8192])
+    )
+    # Keep weak matches deep in either list from changing the graph seeds
+    # when the caller asks for a few more results from the same translation.
+    pool = (
+        max(_TRANSLATION_WINDOW, limit)
+        if translated_search
+        else max(40, min(300, limit * 8))
+    )
+    description = bool(groups) or literal
+    # Inspect more lexical hits before truncating a description. Different
+    # spellings can compete for a single clue.
+    width = max(pool, 300 if groups else 100) if description else pool
+    scored, matched = _lexical(db, terms, repos, width)
+    use_translation_clues = translated_search and _implementation_support(db, scored)
+    seeds = scored
+    if description and scored:
+        scored, matched, seeds = _description_candidates(
+            db,
+            query,
+            terms,
+            pool,
+            groups,
+            scored,
+            matched,
+            translated if use_translation_clues else "",
+        )
+    lexical_ranks = (
+        {uid: i for i, uid in enumerate(scored, 1)} if trace is not None else {}
+    )
     if intent in {"definition", "usages", "tests"} and not targets:
         targets = list(_mentioned_identifiers(query))
     usages = (
@@ -1434,8 +1754,19 @@ def _rank(
         if intent in {"usages", "tests", "auto"}
         else {}
     )
+    missing = {}
+    if use_translation_clues:
+        # Grouped queries already give extra weight to literal code terms.
+        # In that case inferred aliases can drown out the user's own words.
+        if not groups or not any(
+            weight == 1 and term.isascii() for term, weight in terms.items()
+        ):
+            missing = _missing_terms(query, translated)
     if provider is not None:
-        vectors = _vector_scores(db, provider, query, scored, repos, pool, translated)
+        vector_text = translated
+        if missing and groups:
+            vector_text = _vector_translation(translated, missing, matched)
+        vectors = _vector_scores(db, provider, query, seeds, repos, pool, vector_text)
         # Without a named target, a lexical outlier (e.g. an option setter)
         # can mask callers supported by both lists. Use equal reciprocal rank
         # fusion at the same peak scale, keeping ties and weak cosines intact.
@@ -1458,13 +1789,18 @@ def _rank(
                 else 0.55 * score + 0.65 / (1 + rank / 5)
             )
             scored[symbol_id] = (lexical, reasons)
+        scale = (
+            _translation_confidence(vectors)
+            if use_translation_clues and scored and not balance
+            else 1.0
+        )
         previous = None
         for position, (symbol_id, similarity) in enumerate(vectors.items()):
             if similarity != previous:
                 rank = position
                 previous = similarity
             score, reasons = scored.get(symbol_id, (0.0, []))
-            confidence = min(1.0, similarity / 0.65)
+            confidence = scale * min(1.0, similarity / 0.65)
             semantic = (
                 confidence * 1.1 / (1 + rank / 60)
                 if balance
@@ -1548,6 +1884,13 @@ def _rank(
         if symbol_id in records:
             records[symbol_id]["qualified_name"] = qualified
     declarations = {uid for uid, _, _ in anchors}
+    prefer_code = (
+        behavior
+        and not targets
+        and not (repos and repos.source)
+        and len(query[:8192].split(None, 2)) == 3
+        and not _SUPPORTING_SOURCES.search(query[:8192])
+    )
     for uid, row in list(records.items()):
         if uid in declarations and row["kind"] not in {"file", "section", "chunk"}:
             row["role"] = "declaration"
@@ -1555,12 +1898,22 @@ def _rank(
             del records[uid]
         elif uid in usages:
             row["role"] = usages[uid]
+        elif prefer_code and (category := source_type(row["path"])) != "code":
+            score, reasons = scored[uid]
+            # Test names often repeat the entire translated behavior.
+            weight = 0.2 if translated_search and category == "tests" else 0.65
+            scored[uid] = (
+                score * weight,
+                [*reasons, "supporting source: tests or docs"],
+            )
     for row in db.execute(
         f"SELECT id,owner FROM retrieval_scopes WHERE id IN ({placeholders})", ids
     ):
         hit = records.get(row["id"])
         if hit:
             hit["qualified_name"] = row["owner"] + "." + hit["name"]
+    if use_translation_clues:
+        _translated_implementations(records, scored, missing, terms)
     if topic and records:
         signals = _workflow_signals(db, records, topic)
         for uid, boost in signals.items():
@@ -1579,7 +1932,6 @@ def _rank(
                 or uid in declarations
                 or topic.intersection(matched.get(uid, ()))
             }
-    rerank_dir = os.environ.get("GREPHOPPER_RERANK_DIR")
     if (
         records
         and rerank_dir
@@ -2433,6 +2785,7 @@ def context(
         mentioned=mentioned,
         intent=intent,
         trace=trace,
+        refine_translation=mode == "explain",
         research_names=source_names
         if mode == "research" and _source_cost is not None
         else None,
@@ -2452,9 +2805,7 @@ def context(
         # Stop once the actual operation has been shown. A long enclosing
         # class, a protocol stub or a test factory adds little to this answer.
         focused = {h["repo"] for h in ranked if h.get("role") == "implementation"}
-        if focused and not re.search(
-            r"\b(?:tests?|docs?|тест\w*|документаци\w*)\b", query, re.I
-        ):
+        if focused and not _SUPPORTING_SOURCES.search(query):
             ranked = [
                 h
                 for h in ranked
